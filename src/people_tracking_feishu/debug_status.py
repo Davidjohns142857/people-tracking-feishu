@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import uuid
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from datetime import datetime, time, timedelta, timezone
@@ -23,7 +24,47 @@ def is_debug_name(name: str) -> bool:
     return name.upper().startswith(PREFIX)
 
 
-def record_fetch(state, source: dict, started: str, observation) -> None:
+def _has_transport_table(db) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_fetch_receipts'").fetchone() is not None
+
+
+def _ensure_transport_table(db) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS control_fetch_receipts (
+        receipt_id TEXT PRIMARY KEY, source_id TEXT NOT NULL, run_id TEXT,
+        observation_id TEXT, attempted_at TEXT NOT NULL, response_at TEXT,
+        http_status INTEGER, received_version TEXT, body_sha256 TEXT
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS control_fetch_source_time ON control_fetch_receipts(source_id,attempted_at)")
+
+
+def control_binding(state, config: dict, source_id: str) -> dict:
+    """Resolve exactly one enabled test homepage in the configured authority.
+
+    A locally added [TEST] person or a row from a different roster is insufficient.
+    This reads existing trusted sync state; it does not create enrollment evidence.
+    """
+    ref = (config.get("master_database") or {}).get("authoritative_source_ref")
+    if not isinstance(ref, str) or not ref.strip():
+        raise ValueError("control scan requires the configured authoritative_source_ref")
+    row = state.db.execute(
+        """SELECT s.*,p.canonical_name FROM sources s JOIN people p USING(person_key)
+           WHERE s.source_id=? AND s.kind='homepage' AND s.tracking_enabled=1""", (source_id,)
+    ).fetchone()
+    if not row or not is_debug_name(row["canonical_name"]):
+        raise ValueError("control scan requires an enabled [TEST] homepage source")
+    records = state.db.execute(
+        """SELECT source_record_id,last_seen_at FROM source_roster_records rr
+           WHERE source_ref=? AND person_key=? AND status='active'
+           AND EXISTS(SELECT 1 FROM json_each(rr.source_ids_json) WHERE value=?)""",
+        (ref, row["person_key"], source_id),
+    ).fetchall()
+    if len(records) != 1:
+        raise ValueError("control source must have exactly one active authoritative roster binding")
+    return {**dict(row), "record_id": records[0]["source_record_id"], "source_ref": ref,
+            "readback_at": records[0]["last_seen_at"]}
+
+
+def record_fetch(state, source: dict, started: str, observation, *, run_id: str | None = None) -> str:
     """Save the transport result, even if parsing later rejects the page."""
     key = "control_debug_fetch:" + source["source_id"]
     previous = state.get_meta(key, {})
@@ -33,24 +74,49 @@ def record_fetch(state, source: dict, started: str, observation) -> None:
         "response_at": observation.observed_at if observation else None,
         "http_status": observation.status_code if observation else None,
         "received_version": None,
+        "body_sha256": None,
         "last_version_receipt": previous.get("last_version_receipt"),
     }
     if observation and observation.status_code == 200:
         body = observation.body
         if isinstance(body, str):
             body = body.encode()
+        if isinstance(body, bytes):
+            result["body_sha256"] = hashlib.sha256(body).hexdigest()
         match = MARKER.search(body) if isinstance(body, bytes) else None
         if match:
             version = match[1].decode()
             result["received_version"] = version
             result["last_version_receipt"] = {
                 "version": version, "received_at": observation.observed_at,
-                "body_sha256": hashlib.sha256(body).hexdigest(),
+                "body_sha256": result["body_sha256"],
             }
+    receipt_id = "control_fetch_" + uuid.uuid4().hex
+    _ensure_transport_table(state.db)
+    state.db.execute(
+        """INSERT INTO control_fetch_receipts(receipt_id,source_id,run_id,attempted_at,
+           response_at,http_status,received_version,body_sha256) VALUES(?,?,?,?,?,?,?,?)""",
+        (receipt_id, source["source_id"], run_id, started, result["response_at"],
+         result["http_status"], result["received_version"], result["body_sha256"]),
+    )
+    result["receipt_id"] = receipt_id
     state.set_meta(key, result)
+    return receipt_id
 
 
-def _version_progress(db, source_id: str, receipt: dict | None) -> dict:
+def link_fetch_observation(state, receipt_id: str, *, run_id: str, source_id: str, observed_at: str) -> None:
+    row = state.db.execute(
+        "SELECT observation_id FROM observations WHERE run_id=? AND source_id=? AND observed_at=?",
+        (run_id, source_id, observed_at),
+    ).fetchone()
+    if row:
+        state.db.execute(
+            "UPDATE control_fetch_receipts SET observation_id=? WHERE receipt_id=? AND run_id=? AND source_id=?",
+            (row[0], receipt_id, run_id, source_id),
+        )
+
+
+def _version_progress(db, source_id: str, receipt: dict | None, *, until: str | None = None) -> dict:
     progress = {
         "first_detected_at": None, "first_detection_observation_id": None,
         "confirmed_at": None, "confirmation_observation_id": None, "fact_review": None,
@@ -61,12 +127,13 @@ def _version_progress(db, source_id: str, receipt: dict | None) -> dict:
     # The full-body receipt is post-transport. A delta must contain the matching
     # token in the actual changed item, and not merely in a report summary.
     for row in db.execute(
-        """SELECT observation_id, observed_at, decision_status, delta_json
-           FROM observations WHERE source_id=? AND health_status='healthy'
-           AND decision_status IN ('candidate','changed')
-           AND instr(delta_json,?)>0
-           ORDER BY julianday(observed_at), observation_id""",
-        (source_id, version),
+        """SELECT o.observation_id,o.observed_at,o.decision_status,o.delta_json
+           FROM observations o JOIN runs r USING(run_id)
+           WHERE o.source_id=? AND o.health_status='healthy' AND r.purpose='production'
+           AND o.decision_status IN ('candidate','changed') AND instr(o.delta_json,?)>0
+           AND (? IS NULL OR julianday(o.observed_at)<=julianday(?))
+           ORDER BY julianday(o.observed_at),o.observation_id""",
+        (source_id, version, until, until),
     ):
         delta = json.loads(row["delta_json"])
         items = [
@@ -96,6 +163,93 @@ def _version_progress(db, source_id: str, receipt: dict | None) -> dict:
     if review:
         progress["fact_review"] = dict(review)
     return progress
+
+
+def transport_history(state, source_id: str, *, limit: int | None = None) -> list[dict]:
+    """Durable transport attempts, including 304/errors; never reconstruct old hashes."""
+    if not _has_transport_table(state.db):
+        return []
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 10000):
+        raise ValueError("history limit must be between 1 and 10000")
+    sql = """SELECT f.* FROM control_fetch_receipts f JOIN runs r USING(run_id)
+             WHERE f.source_id=? AND r.purpose='production'
+             ORDER BY julianday(attempted_at),receipt_id"""
+    rows = [dict(row) for row in state.db.execute(sql, (source_id,))]
+    return rows[-limit:] if limit else rows
+
+
+def coverage_by_kind(state, *, since: str, until: str) -> dict:
+    """Developer funnel: current enrollment is distinct from historical observations."""
+    kinds = ("homepage", "scholar", "github", "linkedin")
+    result = {kind: {
+        "registered_people": 0, "registered_sources": 0, "enabled_people": 0,
+        "enabled_sources": 0, "observed_people": 0, "observed_sources": 0,
+        "healthy_comparable_people": 0, "healthy_comparable_sources": 0,
+        "not_observed_in_window_sources": 0, "never_observed_as_of_sources": 0,
+        "overdue_current_schedule_sources": 0, "latest_status_counts_as_of": {},
+        "observation_status_counts": {}, "review_disposition_counts_current": {},
+    } for kind in kinds}
+    rows = state.db.execute(
+        """SELECT s.source_id,s.person_key,s.kind,s.tracking_enabled,s.next_check_at,
+            (SELECT o.decision_status FROM observations o JOIN runs r USING(run_id)
+             WHERE o.source_id=s.source_id AND r.purpose='production'
+             AND julianday(o.observed_at)<=julianday(?)
+             ORDER BY julianday(o.observed_at) DESC,o.observation_id DESC LIMIT 1) AS latest
+           FROM sources s JOIN people p USING(person_key) WHERE p.canonical_name NOT LIKE '[TEST] %'""",
+        (until,),
+    ).fetchall()
+    observations = state.db.execute(
+        """SELECT o.source_id,o.decision_status,o.health_status FROM observations o JOIN runs r USING(run_id)
+           WHERE r.purpose='production' AND julianday(o.observed_at)>julianday(?)
+           AND julianday(o.observed_at)<=julianday(?)""", (since, until)
+    ).fetchall()
+    by_source: dict[str, list] = {}
+    for obs in observations:
+        by_source.setdefault(obs["source_id"], []).append(obs)
+    sets = {kind: {key: set() for key in ("registered_people", "enabled_people", "observed_people", "healthy_comparable_people")} for kind in kinds}
+    for source in rows:
+        kind = source["kind"]
+        if kind not in result:
+            continue
+        item = result[kind]
+        sets[kind]["registered_people"].add(source["person_key"])
+        item["registered_sources"] += 1
+        if source["tracking_enabled"]:
+            item["enabled_sources"] += 1
+            sets[kind]["enabled_people"].add(source["person_key"])
+            # SQLite's timezone-aware comparison also tolerates legacy malformed
+            # schedule values without breaking the whole developer report.
+            if source["next_check_at"] and state.db.execute("SELECT julianday(?)<=julianday(?)", (source["next_check_at"], until)).fetchone()[0]:
+                item["overdue_current_schedule_sources"] += 1
+        latest = source["latest"] or "never_observed"
+        item["latest_status_counts_as_of"][latest] = item["latest_status_counts_as_of"].get(latest, 0) + 1
+        item["never_observed_as_of_sources"] += source["latest"] is None
+        source_obs = by_source.get(source["source_id"], [])
+        if source_obs:
+            item["observed_sources"] += 1
+            sets[kind]["observed_people"].add(source["person_key"])
+        else:
+            item["not_observed_in_window_sources"] += 1
+        if any(o["health_status"] == "healthy" and o["decision_status"] in {"unchanged", "noise", "candidate", "changed"} for o in source_obs):
+            item["healthy_comparable_sources"] += 1
+            sets[kind]["healthy_comparable_people"].add(source["person_key"])
+        for obs in source_obs:
+            key = obs["decision_status"]
+            item["observation_status_counts"][key] = item["observation_status_counts"].get(key, 0) + 1
+    for kind in kinds:
+        result[kind].update({key: len(value) for key, value in sets[kind].items()})
+    for row in state.db.execute(
+        """SELECT s.kind,e.disposition,COUNT(*) AS n FROM event_ledger e JOIN sources s USING(source_id)
+           JOIN people p ON p.person_key=e.person_key
+           WHERE e.event_type='person_signal' AND p.canonical_name NOT LIKE '[TEST] %'
+           AND julianday(e.created_at)<=julianday(?) GROUP BY s.kind,e.disposition""", (until,)
+    ):
+        if row["kind"] in result:
+            result[row["kind"]]["review_disposition_counts_current"][row["disposition"]] = row["n"]
+    return {"since": since, "until": until, "kinds": result,
+            "registration_scope": "current retained local sources/enabled state; historical enrollment unavailable; not independent remote list verification",
+            "overdue_scope": "current next_check_at only; historical due state unavailable",
+            "review_scope": "current disposition for events created by cutoff; not reconstructed historical disposition"}
 
 
 def status(state, *, now: datetime, timezone_name: str, tick: dict | None = None) -> dict:
@@ -139,7 +293,21 @@ def status(state, *, now: datetime, timezone_name: str, tick: dict | None = None
         source = dict(row)
         fetch = state.get_meta("control_debug_fetch:" + source["source_id"], {})
         source["fetch"] = fetch
-        source.update(_version_progress(db, source["source_id"], fetch.get("last_version_receipt")))
+        source.update(_version_progress(db, source["source_id"], fetch.get("last_version_receipt"), until=now.isoformat()))
+        history = [r for r in transport_history(state, source["source_id"]) if datetime.fromisoformat((r["response_at"] or r["attempted_at"]).replace("Z", "+00:00")) <= now]
+        versions = {}
+        for receipt in history:
+            if receipt["received_version"]:
+                version = receipt["received_version"]
+                versions.setdefault(version, {"version": version, "first_received_at": receipt["response_at"],
+                                              "body_sha256_values": [], "fetch_count": 0})
+                entry = versions[version]
+                entry["fetch_count"] += 1
+                entry["last_received_at"] = receipt["response_at"]
+                if receipt["body_sha256"] not in entry["body_sha256_values"]:
+                    entry["body_sha256_values"].append(receipt["body_sha256"])
+        source["version_history"] = [{**value, **_version_progress(db, source["source_id"], value, until=now.isoformat())} for value in versions.values()]
+        source["transport_receipt_count"] = len(history)
         sources.append(source)
     flags = ("roster_sync_failed", "roster_bridge_waiting", "master_bridge_waiting",
              "validation_failed", "reviews_waiting")
@@ -151,6 +319,7 @@ def status(state, *, now: datetime, timezone_name: str, tick: dict | None = None
              "observed_sources", "healthy_comparable_sources"), (*active, *seen)
         )),
         "last_run": dict(last) if last else None,
+        "coverage_by_kind": coverage_by_kind(state, since=cutoff, until=now.isoformat()),
         "control_sources": sources,
         "tick_blockers": [flag for flag in flags if tick and tick.get(flag)],
         "scope": "production database observations; excludes test profiles from coverage",
@@ -175,6 +344,16 @@ def markdown(report: dict) -> str:
     ]
     if report["tick_blockers"]:
         lines.append("本轮待处理：" + "、".join(report["tick_blockers"]))
+    funnel = report.get("coverage_by_kind", {})
+    for kind, row in funnel.get("kinds", {}).items():
+        statuses = row["observation_status_counts"]
+        issues = sum(statuses.get(key, 0) for key in ("source_issue", "source_issue_pending", "parser_anomaly", "binding_review", "binding_conflict"))
+        lines.append(f"- {kind}：当前启用 {row['enabled_people']} 人/{row['enabled_sources']} 源；"
+                     f"窗口观察 {row['observed_sources']} 源，可比较 {row['healthy_comparable_sources']} 源；"
+                     f"未观察 {row['not_observed_in_window_sources']} 源，异常观察 {issues} 次；"
+                     f"候选 {statuses.get('candidate', 0)} 次、确认变化 {statuses.get('changed', 0)} 次。")
+    if funnel:
+        lines.append("登记/启用与到期数取当前状态；窗口覆盖取实际生产观察，不据此反推历史登记或到期。")
     if not report["control_sources"]:
         lines.append("控制主页待接入，尚无线上测试回执。")
     for source in report["control_sources"]:
@@ -193,9 +372,11 @@ def markdown(report: dict) -> str:
     return "\n".join(lines)
 
 
-def export_control_observations(state, config: dict, source_id: str) -> dict:
+def export_control_observations(state, config: dict, source_id: str, *, limit: int | None = None) -> dict:
     """Return only the ledger and list readback for one controlled homepage."""
     db = state.db
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 10000):
+        raise ValueError("history limit must be between 1 and 10000")
     source = db.execute(
         """SELECT s.url,s.person_key FROM sources s JOIN people p USING(person_key)
            WHERE s.source_id=? AND s.kind='homepage' AND p.canonical_name LIKE '[TEST] %'""",
@@ -219,13 +400,15 @@ def export_control_observations(state, config: dict, source_id: str) -> dict:
         "record_id": record["source_record_id"],
     }
     observations = []
-    for row in db.execute(
-        """SELECT o.observation_id,o.run_id,o.observed_at,o.health_status,
+    query = """SELECT o.observation_id,o.run_id,o.observed_at,o.health_status,
                   o.decision_status,o.delta_json FROM observations o JOIN runs r USING(run_id)
            WHERE o.source_id=? AND r.purpose='production' AND r.status IN ('completed','partial')
-           ORDER BY julianday(o.observed_at) DESC,o.observation_id DESC LIMIT 60""",
-        (source_id,),
-    ):
+           ORDER BY julianday(o.observed_at) DESC,o.observation_id DESC"""
+    parameters = [source_id]
+    if limit is not None:
+        query += " LIMIT ?"
+        parameters.append(limit)
+    for row in db.execute(query, parameters):
         delta = json.loads(row["delta_json"])
         decision = {"status": row["decision_status"], "health_status": row["health_status"]}
         for group in ("additions", "modifications", "removals"):
@@ -246,6 +429,11 @@ def export_control_observations(state, config: dict, source_id: str) -> dict:
         "registration": {**common, "readback_at": record["last_seen_at"],
                          "evidence_ref": "production-roster:" + record["source_record_id"]},
         "observations": list(reversed(observations)),
+        "transport_receipts": [{**common, **receipt,
+                                "evidence_ref": "production-control-fetch:" + receipt["receipt_id"]}
+                               for receipt in transport_history(state, source_id, limit=limit)],
+        "history_complete": limit is None,
+        "transport_history_scope": "durable attempts recorded by this version; older transport bytes cannot be reconstructed",
     }
 
 

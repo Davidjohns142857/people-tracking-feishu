@@ -2,9 +2,11 @@
 
 先不要解压。确认附件中同时存在同一 release、同一 basename 的 ZIP 和 `ZIP.sha256`；缺少任一文件就停止。进入只含这两个下载资产的临时目录，Linux 用 `sha256sum -c '<ZIP文件名>.sha256'`，macOS 用 `shasum -a 256 -c '<ZIP文件名>.sha256'`。checksum 未明确返回成功时，禁止解压、导入或执行包内任何 Python。不要用包内脚本替代这一步外部 checksum 校验。
 
-checksum 成功后才解压，进入唯一的 `people-tracking-feishu-<version>` 目录，运行 `python3 verify_release.py`。
-若是现有系统升级，使用 `python3 install_bundle.py --upgrade --doctor` 和 `--upgrade --dry-run`，随后是
-`--upgrade --apply`；首次安装才省略 `--upgrade`。校验成功并满足依赖时直接 apply。任何真实依赖或权限错误
+checksum 成功后才解压，进入唯一的 `people-tracking-feishu-<version>` 目录。确认 Python 3.12 或 3.11，
+用 `python3.12 -B verify_release.py` 验包。有 3.11 时可用对应命令。若只需要本机预验收，执行
+`python3.12 -B local_preflight.py --root NEW_ISOLATED_ROOT`，按包内本机验收说明报告结果。
+若已授权现有系统升级，使用 `python3.12 -B install_bundle.py --upgrade --doctor` 和 `--upgrade --dry-run`，
+核对 `plan.ready_to_apply=true` 后执行 `--upgrade --apply`；首次安装才省略 `--upgrade`。任何真实依赖或权限错误
 只报告具体技术状态；现有凭证、其他 Skills 和服务保留。不要执行 `lark-cli config init --new`，不要要求提供凭证。
 
 安全边界必须如实报告：ZIP 与 `.sha256` 来自同一个 GitHub Release，这能校验传输/存储完整性，不能独立认证发布者。当前 release 模板不生成 Sigstore/GitHub Artifact Attestation；信任根是 GitHub HTTPS、仓库发布权限和维护者不改写 tag/Release 的纪律。若用户要求独立发布者认证，在维护者通过另一个可信渠道给出 digest 或签名证明前停止安装，不得把同源 checksum 宣称为数字签名或外部证明。

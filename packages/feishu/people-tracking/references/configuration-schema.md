@@ -104,6 +104,11 @@
 `MON`—`SUN`）。OpenClaw 隔离宿主 Agent tick 每次先做廉价名单版本对账，再仅扫描 SQLite 中已到期的来源；
 `schedule.scan` 决定来源的健康检查周期，不会让名单同步变成网页全量重抓。
 
+`schedule.control_page` 是可选的单来源测试检查，包含 `enabled`、`source_id` 和可选
+`interval_minutes`（15–60，缺省 15）。只作用于唯一权威名单记录对应的已启用测试主页。
+不影响普通主页和 Scholar。会议窗口可通过可选的 `conference_watch` 配置，见
+[研究动态与会议窗口](research-signals.md)。
+
 来源 `kind` 只允许：`feishu_base`、`feishu_doc`、`feishu_wiki`、`local_file`、`people_intel_api`。
 `people_intel_api` 只接受通过公开 URL 安全门的 HTTPS 地址；禁止 loopback、私网、
 link-local、URL credentials、token query 和非 80/443 端口。

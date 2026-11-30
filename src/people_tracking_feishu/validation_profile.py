@@ -13,6 +13,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import threading
 import unicodedata
 import uuid
@@ -130,6 +131,12 @@ def _render(root: Path, manifest: dict[str, Any]) -> None:
     pending = public / "index.html.pending"
     pending.write_text(body, encoding="utf-8")
     pending.replace(public / "index.html")
+    events = _records(root / "injections.jsonl")
+    _append(root / "page-versions.jsonl", {
+        "event_id": events[-1]["event_id"] if events else None,
+        "page_version": version, "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        "rendered_at": _now(),
+    })
 
 
 def init_profile(
@@ -208,7 +215,8 @@ def _advance(root: Path, manifest: dict[str, Any], scenario: str, at: str) -> di
     ).isoformat())
     _write(root / "manifest.json", manifest)
     _render(root, manifest)
-    return record
+    page = _records(root / "page-versions.jsonl")[-1]
+    return {**record, "page_version": page["page_version"], "body_sha256": page["body_sha256"]}
 
 
 def advance_profile(root: Path, *, scenario: str = "current") -> dict[str, Any]:
@@ -237,10 +245,11 @@ def export_registration(root: Path) -> dict[str, Any]:
             "registered_in_remote_list": bool(manifest.get("registration_receipt")),
             "remote_registration_verified_by_this_process": False,
             "registration_receipt": manifest.get("registration_receipt"),
+            "current_page": next(iter(reversed(_records(root / "page-versions.jsonl"))), None),
             "deployment": {
                 "publish_directory": str(root / "public"),
                 "public_url_required": not bool(manifest["public_url"]),
-                "private_files_must_not_be_published": ["manifest.json", "injections.jsonl", "observations.jsonl", "validation.sqlite3"],
+                "private_files_must_not_be_published": ["manifest.json", "injections.jsonl", "page-versions.jsonl", "publications.jsonl", "registration-readbacks.jsonl", "observations.jsonl", "remote-observations.jsonl", "remote-transports.jsonl", "validation.sqlite3"],
                 "host_tick_callable": "people_tracking_feishu.validation_profile.tick_profile",
                 "remote_steps": [
                     "Continuously serve this exact public directory at the declared public HTTPS URL, or publish every mutation using an external writer.",
@@ -279,9 +288,16 @@ def record_registration_receipt(root: Path, receipt: dict[str, Any]) -> dict[str
         if not manifest["public_url"] or receipt["source_url"] != manifest["public_url"]:
             raise ValueError("receipt URL must match the deployed controlled-profile URL")
         existing = manifest.get("registration_receipt")
-        if existing and existing != receipt:
-            raise ValueError("registration receipt is already frozen; use a new validation instance")
-        manifest["registration_receipt"] = receipt
+        if existing and any(existing[k] != receipt[k] for k in ("record_id", "source_id", "source_url")):
+            raise ValueError("registration binding is already frozen; use a new validation instance")
+        readbacks = _records(root / "registration-readbacks.jsonl")
+        if existing and not readbacks:
+            _append(root / "registration-readbacks.jsonl", existing)
+            readbacks = _records(root / "registration-readbacks.jsonl")
+        if not any({k: v for k, v in row.items() if k not in {"previous_hash", "record_hash"}} == receipt for row in readbacks):
+            _append(root / "registration-readbacks.jsonl", receipt)
+        if not existing or _time(receipt["readback_at"]) >= _time(existing["readback_at"]):
+            manifest["registration_receipt"] = receipt
         _write(root / "manifest.json", manifest)
     return export_registration(root)
 
@@ -331,7 +347,8 @@ def record_publication_receipt(root: Path, receipt: dict[str, Any]) -> dict[str,
     """Record target origin visibility, independently of local mutation preparation."""
     root = Path(root)
     required = {"event_id", "published_at", "source_url", "evidence_ref"}
-    if not isinstance(receipt, dict) or set(receipt) != required or any(
+    enhanced = required | {"page_version", "body_sha256"}
+    if not isinstance(receipt, dict) or set(receipt) not in (required, enhanced) or any(
         not isinstance(receipt[k], str) or not receipt[k].strip() for k in required
     ):
         raise ValueError("publication receipt requires event ID, public URL, published_at and evidence ref")
@@ -343,12 +360,141 @@ def record_publication_receipt(root: Path, receipt: dict[str, Any]) -> dict[str,
         event = events.get(receipt["event_id"])
         if not event or published < _time(event["injected_at"]) or published > _time(_now()):
             raise ValueError("publication timestamp must follow local preparation and cannot be in the future")
+        if set(receipt) == enhanced:
+            page = next((p for p in _records(root / "page-versions.jsonl") if p["event_id"] == event["event_id"]), None)
+            if not page or any(receipt[k] != page[k] for k in ("page_version", "body_sha256")):
+                raise ValueError("publication version/hash must match the preserved controlled page bytes")
         old = {r["event_id"]: r for r in _records(root / "publications.jsonl")}.get(receipt["event_id"])
         if old:
-            if {k: v for k, v in old.items() if k not in {"previous_hash", "record_hash"}} != receipt:
+            previous = {k: v for k, v in old.items() if k not in {"previous_hash", "record_hash"}}
+            if set(receipt) == enhanced and set(previous) == required and all(previous[k] == receipt[k] for k in required):
+                return _append(root / "publications.jsonl", receipt)
+            if previous != receipt:
                 raise ValueError("publication receipt is already frozen")
             return old
         return _append(root / "publications.jsonl", receipt)
+
+
+def import_remote_transports(root: Path, evidence: list[dict[str, Any]]) -> dict[str, Any]:
+    """Retain immutable production fetch receipts, separate from fact observations."""
+    root = Path(root)
+    required = {"receipt_id", "source_id", "source_url", "record_id", "run_id", "observation_id",
+                "attempted_at", "response_at", "http_status", "received_version", "body_sha256", "evidence_ref"}
+    if not isinstance(evidence, list):
+        raise ValueError("transport evidence must be a list")
+    with _locked(root) as manifest:
+        registration = manifest.get("registration_receipt")
+        if not registration:
+            raise ValueError("record the remote list readback receipt before importing transports")
+        existing = {r["receipt_id"]: r for r in _records(root / "remote-transports.jsonl")}
+        prepared = {}
+        for item in evidence:
+            if not isinstance(item, dict) or set(item) != required:
+                raise ValueError("remote transport fields mismatch")
+            for key in required - {"observation_id", "response_at", "http_status", "received_version", "body_sha256"}:
+                if not isinstance(item[key], str) or not item[key].strip():
+                    raise ValueError("transport references must be nonempty strings")
+            if any(item[k] != registration[k] for k in ("source_id", "source_url", "record_id")):
+                raise ValueError("transport does not match registered source")
+            _time(item["attempted_at"])
+            if item["response_at"] is not None:
+                _time(item["response_at"])
+            if item["observation_id"] is not None and (not isinstance(item["observation_id"], str) or not item["observation_id"]):
+                raise ValueError("invalid transport observation reference")
+            if item["http_status"] is not None and (type(item["http_status"]) is not int or not 0 <= item["http_status"] <= 599):
+                raise ValueError("invalid transport HTTP status")
+            if item["body_sha256"] is not None and (not isinstance(item["body_sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", item["body_sha256"])):
+                raise ValueError("invalid transport body hash")
+            if item["received_version"] is not None and (not isinstance(item["received_version"], str) or not re.fullmatch(r"CTRL-[a-f0-9]{8}-[0-9]{5,}", item["received_version"])):
+                raise ValueError("invalid transport page version")
+            if item["http_status"] != 200 and (item["received_version"] is not None or item["body_sha256"] is not None):
+                raise ValueError("only a fresh 200 body may attest a page version/hash")
+            if len(json.dumps(item)) > 10000:
+                raise ValueError("transport evidence exceeds compact receipt size")
+            previous = existing.get(item["receipt_id"])
+            if previous and {k: v for k, v in previous.items() if k not in {"previous_hash", "record_hash"}} != item:
+                raise ValueError("transport receipt was replayed with changed evidence")
+            if item["receipt_id"] in prepared:
+                raise ValueError("duplicate transport receipt ID in batch")
+            if not previous:
+                prepared[item["receipt_id"]] = item
+        for item in prepared.values():
+            _append(root / "remote-transports.jsonl", item)
+    return {"imported": len(prepared), "evidence_source": "target_runner_transport_receipts", "independently_verified": False}
+
+
+def _reconcile(root: Path, manifest: dict[str, Any], now: datetime) -> dict[str, Any]:
+    events = [e for e in _records(root / "injections.jsonl") if _time(e["injected_at"]) <= now]
+    publications = {p["event_id"]: p for p in _records(root / "publications.jsonl") if _time(p["published_at"]) <= now}
+    observations = {o["observation_id"]: o for o in _records(root / "remote-observations.jsonl") if _time(o["observed_at"]) <= now}
+    transports = sorted([t for t in _records(root / "remote-transports.jsonl")
+                         if _time(t["attempted_at"]) <= now and (not t["response_at"] or _time(t["response_at"]) <= now)],
+                        key=lambda t: (_time(t["attempted_at"]), t["receipt_id"]))
+    results = []
+    for index, event in enumerate(events):
+        publication = publications.get(event["event_id"])
+        if not publication or not publication.get("body_sha256") or not publication.get("page_version"):
+            results.append({"event_id": event["event_id"], "status": "blocked", "reason": "publication_version_hash_missing"})
+            continue
+        start = _time(publication["published_at"])
+        following = next((publications[e["event_id"]] for e in events[index+1:] if e["event_id"] in publications), None)
+        end = _time(following["published_at"]) if following else now
+        # The exact version may still be seen on a CDN after a newer publication.
+        # Keep it in the audit; it does not count as detection of the newer version.
+        period = [t for t in transports if start <= _time(t["response_at"] or t["attempted_at"]) <= end]
+        same_version = [t for t in period if t["http_status"] == 200 and t["received_version"] == publication["page_version"]]
+        matched = [t for t in same_version if t["body_sha256"] == publication["body_sha256"]]
+        mismatched = [t for t in same_version if t["body_sha256"] != publication["body_sha256"]]
+        joined = []
+        for transport in matched:
+            observation = observations.get(transport["observation_id"])
+            if observation and observation["run_id"] == transport["run_id"] and observation["observed_at"] == transport["response_at"]:
+                joined.append((transport, observation))
+        if event["expected_page_change"]:
+            detected = next((o for _, o in joined if o["decision"]["status"] in {"candidate", "changed"} and _matches_fact(o["decision"], event)), None)
+            confirmed = next((o for _, o in joined if o["decision"]["status"] == "changed" and _matches_fact(o["decision"], event)), None)
+            completed = confirmed is not None
+            completed_at = confirmed["observed_at"] if confirmed else None
+        else:
+            detected = confirmed = None
+            comparable = next((o for _, o in joined if o["decision"].get("health_status") == "healthy" and o["decision"]["status"] in {"unchanged", "noise"}), None)
+            completed = comparable is not None
+            completed_at = comparable["observed_at"] if comparable else None
+        failures = ["same_version_body_hash_mismatch"] if mismatched else []
+        if not event["expected_page_change"] and any(o["decision"].get("health_status") == "healthy" and o["decision"]["status"] in {"candidate", "changed"} for _, o in joined):
+            failures.append("no_change_false_positive")
+        first_received = min((_time(t["response_at"]) for t in matched if t["response_at"]), default=None)
+        transport_wait = ((first_received or now) - start).total_seconds()
+        confirmation_wait = ((_time(completed_at) if completed_at else now) - start).total_seconds()
+        if transport_wait > manifest["detection_sla_seconds"]:
+            failures.append("page_transport_sla_exceeded")
+        if confirmation_wait > manifest["confirmation_sla_seconds"]:
+            failures.append("version_observation_join_sla_exceeded")
+        results.append({"event_id": event["event_id"], "page_version": publication["page_version"],
+                        "body_sha256": publication["body_sha256"], "published_at": publication["published_at"],
+                        "transport_receipt_ids": [t["receipt_id"] for t in matched],
+                        "joined_observation_ids": [o["observation_id"] for _, o in joined],
+                        "first_received_at": first_received.isoformat() if first_received else None,
+                        "transport_delay_seconds": transport_wait if first_received else None,
+                        "confirmation_delay_seconds": confirmation_wait if completed_at else None,
+                        "first_detected_at": detected["observed_at"] if detected else None,
+                        "confirmed_at": confirmed["observed_at"] if confirmed else None,
+                        "no_change_verified": completed if not event["expected_page_change"] else None,
+                        "status": "failed" if failures else "passed" if completed else "pending", "failures": failures})
+    failed = sum(r["status"] == "failed" for r in results)
+    blocked = sum(r["status"] == "blocked" for r in results)
+    pending = sum(r["status"] == "pending" for r in results)
+    status = "failed" if failed else "blocked" if not manifest.get("registration_receipt") or blocked else "not_started" if not results else "pending" if pending else "passed"
+    return {"status": status, "failed": failed, "blocked": blocked, "pending": pending, "results": results,
+            "scope": "version and exact published body hash joined to imported production observations; host-attested, not independently authenticated"}
+
+
+def reconcile_profile(root: Path, *, at: str | None = None) -> dict[str, Any]:
+    root = Path(root)
+    with _locked(root) as manifest:
+        result = _reconcile(root, manifest, _time(at or _now()))
+        _write(root / "reconciliation-result.json", result)
+        return result
 
 
 def _observe(root: Path, manifest: dict[str, Any], source_url: str, fetcher: Any) -> dict[str, Any]:
@@ -388,7 +534,7 @@ def _observe(root: Path, manifest: dict[str, Any], source_url: str, fetcher: Any
             "http_status": observation.status_code,
             "transport": "real_http",
             "decision": asdict(decision),
-            "body_sha256": hashlib.sha256(str(observation.body or "").encode()).hexdigest(),
+            "body_sha256": hashlib.sha256(observation.body if isinstance(observation.body, bytes) else str(observation.body or "").encode()).hexdigest(),
         })
         return result
     finally:
@@ -432,7 +578,7 @@ def _matches_fact(decision: dict[str, Any], event: dict[str, Any]) -> bool:
     return False
 
 
-def evaluate_profile(root: Path, *, at: str | None = None, evidence_source: str = "local") -> dict[str, Any]:
+def evaluate_profile(root: Path, *, at: str | None = None, evidence_source: str = "local", require_transport: bool = False) -> dict[str, Any]:
     root = Path(root)
     with _locked(root) as manifest:
         now = _time(at or _now())
@@ -514,6 +660,16 @@ def evaluate_profile(root: Path, *, at: str | None = None, evidence_source: str 
             "failed": failures,
             "pending": pending,
         }
+        if evidence_source == "remote":
+            report["transport_reconciliation"] = _reconcile(root, manifest, now)
+            report["acceptance_ready"] = report["status"] == "passed" and report["transport_reconciliation"]["status"] == "passed"
+            if require_transport:
+                report["fact_observation_status"] = report["status"]
+                if report["status"] != "failed":
+                    report["status"] = report["transport_reconciliation"]["status"]
+                combined = [*report["results"], *report["transport_reconciliation"]["results"]]
+                report["failed"] = len({r["event_id"] for r in combined if r["status"] == "failed"})
+                report["pending"] = len({r["event_id"] for r in combined if r["status"] == "pending"})
         _write(root / ("validation-result.json" if evidence_source == "local" else "remote-validation-result.json"), report)
         return report
 

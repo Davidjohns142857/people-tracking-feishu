@@ -2984,6 +2984,17 @@ def command_scan(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any
         state.close()
 
 
+def command_control_scan(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
+    from .tracking import scan_control_source
+
+    config = load_config(paths)
+    state = PortableState(paths.database)
+    try:
+        return scan_control_source(state, paths, config, source_id=args.source_id)
+    finally:
+        state.close()
+
+
 def command_digest(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
     config = load_config(paths)
     state = PortableState(paths.database)
@@ -3130,6 +3141,32 @@ def command_career_search_apply(
         state.close()
 
 
+def command_review_supplement(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
+    from .reporting import apply_review_supplement
+
+    config = load_config(paths)
+    if config.get("state") != "enabled":
+        raise ValueError("review supplement requires an enabled runtime")
+    state = PortableState(paths.database)
+    try:
+        return apply_review_supplement(state, _json_file(args.input))
+    finally:
+        state.close()
+
+
+def command_conference_watch_apply(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
+    from .conference_watch import apply_watch
+
+    config = load_config(paths)
+    if config.get("state") != "enabled":
+        raise ValueError("conference watch requires an enabled runtime")
+    state = PortableState(paths.database)
+    try:
+        return apply_watch(state, config, _json_file(args.input), now=datetime.now(timezone.utc))
+    finally:
+        state.close()
+
+
 def command_validation_profile(
     args: argparse.Namespace, paths: RuntimePaths | None
 ) -> dict[str, Any]:
@@ -3163,8 +3200,14 @@ def command_validation_profile(
         return advance_profile(args.root, scenario=args.scenario)
     if action == "tick":
         return tick_profile(args.root, evidence_source=args.evidence_source)
+    if action == "reconcile":
+        from .validation_profile import reconcile_profile
+        return reconcile_profile(args.root)
     if action == "check":
-        return evaluate_profile(args.root, evidence_source=args.evidence_source)
+        require_transport = getattr(args, "require_transport", False)
+        if require_transport and args.evidence_source != "remote":
+            raise ValueError("transport reconciliation requires remote evidence")
+        return evaluate_profile(args.root, evidence_source=args.evidence_source, require_transport=require_transport)
     if action == "registration":
         return export_registration(args.root)
     if action == "bind-origin":
@@ -3177,6 +3220,9 @@ def command_validation_profile(
         return record_publication_receipt(args.root, _json_file(args.input))
     if action == "import-observations":
         return import_remote_observations(args.root, _json_file(args.input))
+    if action == "import-transports":
+        from .validation_profile import import_remote_transports
+        return import_remote_transports(args.root, _json_file(args.input))
     if action == "smoke":
         return run_local_http_smoke(args.root, subject_name=args.subject_name)
     raise ValueError("unknown controlled-profile action")
@@ -3786,6 +3832,9 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
     now = datetime.now(timezone.utc)
     schedule_state = PortableState(paths.database)
     try:
+        from .conference_watch import accelerated_homepages
+
+        conference_source_ids = accelerated_homepages(schedule_state, config, now=now)
         scan_is_due, last_successful_scan = _scheduled_scan_due(
             schedule_state,
             config["schedule"],
@@ -3797,11 +3846,21 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
         # An empty regular scan must not hide a source that becomes due seconds
         # later. Only fetch-eligible established sources can wake another tick;
         # host blocks, budgets and manual-attention entries remain deferred.
-        scan_is_due = (
+        normal_scan_due = (
             scan_is_due
+            or bool(conference_source_ids)
             or has_due_source_work(schedule_state, config, now=now)
             or recovery_due(schedule_state, now=now)
         )
+        control_due = False
+        control_schedule_error = None
+        if (config["schedule"].get("control_page") or {}).get("enabled"):
+            from .tracking import control_source_due
+            try:
+                control_due = control_source_due(schedule_state, config, now=now)
+            except ValueError as exc:
+                control_schedule_error = {"error_type": type(exc).__name__, "message": str(exc)[:800]}
+        scan_is_due = normal_scan_due or control_due
         pending_source_bridge = schedule_state.get_meta("bridge_request:source_sync")
         pending_master_bridge = schedule_state.get_meta("bridge_request:master_sync")
         roster_checkpoint = schedule_state.get_meta("scheduler_roster_checkpoint")
@@ -3823,6 +3882,8 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
         and pending_master_bridge.get("status") == "pending"
     )
     actions: list[dict[str, Any]] = []
+    if control_schedule_error:
+        actions.append({"operation": "scan_control_homepage", "audience": "developer", "error": control_schedule_error})
     changed_source_ids: list[str] = []
     roster_sync_error: dict[str, str] | None = None
     roster_bridge_waiting = bridge_already_pending
@@ -4025,13 +4086,26 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             }
         validation_failed = False
         scan_error: dict[str, str] | None = None
-        if scan_is_due:
+        if control_due and not (roster_bridge_waiting or master_bridge_waiting):
+            from .tracking import control_source_due, scan_control_source
+            control_source_id = config["schedule"]["control_page"]["source_id"]
+            try:
+                if control_source_due(state, config, now=now):
+                    control_result = scan_control_source(state, paths, config, source_id=control_source_id)
+                    changed_source_ids = [source_id for source_id in changed_source_ids if source_id != control_source_id]
+                    actions.append({"operation": "scan_control_homepage", "audience": "developer", "result": control_result})
+            except Exception as exc:
+                actions.append({
+                    "operation": "scan_control_homepage", "audience": "developer",
+                    "error": {"error_type": type(exc).__name__, "message": str(exc)[:800]},
+                })
+        if normal_scan_due:
             try:
                 result = scan_due(
                     state,
                     paths,
                     config,
-                    source_ids=changed_source_ids,
+                    source_ids=[*changed_source_ids, *conference_source_ids],
                 )
                 actions.append({"operation": "scan_due_only", "result": result})
                 validation_failed = not result.get("validation", {}).get(
@@ -4055,7 +4129,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 validation_failed = True
                 actions.append({"operation": "scan_due_only", "error": scan_error})
 
-        if scan_is_due and not validation_failed:
+        if normal_scan_due and not validation_failed:
             try:
                 master_sync = _sync_or_queue_visible_master(
                     state,
@@ -4101,17 +4175,24 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 state,
                 window_start=(now - timedelta(days=15)).isoformat(),
                 window_end=through.isoformat(),
-                career_only=True,
+                expedited_only=True,
             )
-            if state.db.execute(
-                """SELECT 1 FROM agent_review_requests a
+            expedited = state.db.execute(
+                """SELECT CASE WHEN e.event_id LIKE 'evt_academic_%' THEN 'academic'
+                               WHEN e.event_id LIKE 'evt_material_%' THEN 'material'
+                               ELSE 'career' END AS signal_kind
+                   FROM agent_review_requests a
                    JOIN event_ledger e ON e.event_id=a.event_id
                    WHERE a.status='pending' AND (
                        e.event_id LIKE 'evt_career_%'
+                       OR e.event_id LIKE 'evt_academic_%'
+                       OR e.event_id LIKE 'evt_material_%'
                        OR json_extract(e.payload_json,'$.source_kind')='career_search')
+                   ORDER BY CASE signal_kind WHEN 'career' THEN 0 WHEN 'material' THEN 1 ELSE 2 END
                    LIMIT 1"""
-            ).fetchone():
-                review_path = paths.reports / "scheduled-career-agent-review.json"
+            ).fetchone()
+            if expedited:
+                review_path = paths.reports / "scheduled-expedited-agent-review.json"
                 review_bundle = write_agent_review_bundle(
                     state, review_path, batch_size=int(
                         (config.get("agent_review") or {}).get("batch_size", 100)
@@ -4121,7 +4202,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                     reviews_waiting = True
                     actions.append({
                         "operation": "execution_agent_review",
-                        "kind": "career",
+                        "kind": expedited["signal_kind"],
                         "payload_file": str(review_path),
                         "requests": len(review_bundle["requests"]),
                         "decision_authority": "skill_host_agent",
@@ -4152,6 +4233,20 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                         "completed_count": discovery["completed_count"],
                         "next": "Search the assigned people, then run career-search-apply --input FILE",
                     })
+        if config.get("conference_watch") and not (
+            validation_failed or roster_bridge_waiting or master_bridge_waiting or reviews_waiting or search_waiting
+        ):
+            from .conference_watch import prepare_watch
+
+            conference_request = prepare_watch(state, config, now=datetime.now(timezone.utc))
+            if conference_request:
+                conference_path = paths.reports / (conference_request["request_id"].replace(":", "-") + ".json")
+                secure_write_json(conference_path, conference_request)
+                actions.append({
+                    "operation": "execution_agent_conference_watch",
+                    "payload_file": str(conference_path),
+                    "next": "Read the exact configured official sources, then apply conference-watch-apply --input FILE",
+                })
         for kind in ("daily", "weekly"):
             if not _digest_due_now(kind, now, config["schedule"]):
                 continue
@@ -4159,7 +4254,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             if state.get_meta(f"scheduler_digest_{kind}") == prepared_period:
                 continue
             if reviews_waiting and any(
-                action.get("kind") == "career" for action in actions
+                action.get("kind") in {"career", "academic", "material"} for action in actions
             ):
                 # The existing fact-review lease is already exposed above.
                 continue
@@ -4493,6 +4588,8 @@ def parser() -> argparse.ArgumentParser:
         action="append",
         help="scan this changed source in addition to normally due sources; repeat as needed",
     )
+    control_scan = commands.add_parser("control-scan", help="fully read one active, roster-bound test homepage")
+    control_scan.add_argument("--source-id", required=True)
     scan.add_argument(
         "--max-error-rate",
         type=float,
@@ -4531,9 +4628,13 @@ def parser() -> argparse.ArgumentParser:
 
     review_apply = commands.add_parser("review-apply")
     review_apply.add_argument("--input", type=Path, required=True)
+    review_supplement = commands.add_parser("review-supplement", help="submit additional public evidence for a deferred review")
+    review_supplement.add_argument("--input", type=Path, required=True)
 
     career_search = commands.add_parser("career-search-apply")
     career_search.add_argument("--input", type=Path, required=True)
+    conference_watch = commands.add_parser("conference-watch-apply")
+    conference_watch.add_argument("--input", type=Path, required=True)
 
     commands.add_parser("doctor")
     resume = commands.add_parser("upgrade-resume", help="resume the existing configured runtime after upgrade")
@@ -4553,8 +4654,8 @@ def parser() -> argparse.ArgumentParser:
         dest="validation_action", required=True
     )
     for action in (
-        "init", "advance", "tick", "check", "registration", "smoke",
-        "observe", "bind-origin", "record-receipt", "record-publication", "import-observations",
+        "init", "advance", "tick", "check", "reconcile", "registration", "smoke",
+        "observe", "bind-origin", "record-receipt", "record-publication", "import-observations", "import-transports",
     ):
         action_parser = validation_actions.add_parser(action)
         action_parser.add_argument("--root", type=Path, required=True)
@@ -4577,7 +4678,9 @@ def parser() -> argparse.ArgumentParser:
             action_parser.add_argument(
                 "--evidence-source", choices=("local", "remote"), required=True
             )
-        if action in {"record-receipt", "record-publication", "import-observations"}:
+        if action == "check":
+            action_parser.add_argument("--require-transport", action="store_true")
+        if action in {"record-receipt", "record-publication", "import-observations", "import-transports"}:
             action_parser.add_argument("--input", type=Path, required=True)
 
     sandbox = commands.add_parser("sandbox-e2e")
@@ -4606,11 +4709,14 @@ def main(argv: list[str] | None = None) -> int:
             "source-routes": command_source_routes,
             "bootstrap": command_bootstrap,
             "scan": command_scan,
+            "control-scan": command_control_scan,
             "digest": command_digest,
             "digest-review-apply": command_digest_review_apply,
             "review-export": command_review_export,
             "review-apply": command_review_apply,
+            "review-supplement": command_review_supplement,
             "career-search-apply": command_career_search_apply,
+            "conference-watch-apply": command_conference_watch_apply,
             "doctor": command_doctor,
             "upgrade-resume": command_upgrade_resume,
             "debug-status": command_debug_status,
@@ -4620,11 +4726,11 @@ def main(argv: list[str] | None = None) -> int:
         }
         data = handlers[args.command](args, paths)
         scan_partial = (
-            args.command == "scan"
+            args.command in {"scan", "control-scan"}
             and data.get("tracker_run_status") == "partial"
         )
         validation_failed = (
-            args.command == "scan"
+            args.command in {"scan", "control-scan"}
             and not data.get("validation", {}).get("passed", False)
         ) or (
             args.command == "schedule-tick"
@@ -4662,7 +4768,7 @@ def main(argv: list[str] | None = None) -> int:
             return 3
         if (
             args.command == "validation-profile"
-            and args.validation_action == "check"
+            and args.validation_action in {"check", "reconcile"}
             and profile_result.get("status") != "passed"
         ):
             payload = {

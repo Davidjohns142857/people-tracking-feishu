@@ -114,7 +114,7 @@ def test_http_200_captcha_uses_registered_raw_html_fallback(monkeypatch) -> None
 def test_http_200_waf_header_uses_registered_alternate(monkeypatch) -> None:
     profile_url = "https://profiles.example/alice"
     alternate_url = "https://alice.example/"
-    alternate_html = b"<html><head><title>Alice Zhang</title></head><body><h1>Alice Zhang</h1></body></html>"
+    alternate_html = b"<html><head><title>Alice Zhang</title></head><body><h1>Alice Zhang</h1><p>Research scientist studying reliable machine learning.</p></body></html>"
 
     def fake_http_fetch(url, *, headers, timeout=30):
         if url == profile_url:
@@ -452,7 +452,7 @@ def test_public_api_identity_mismatch_continues_to_next_registered_route(monkeyp
     profile_url = "https://huggingface.co/Yiyuan"
     api_url = "https://huggingface.co/api/users/Yiyuan/overview"
     raw_url = "https://profiles.example/yiyuan/index.html"
-    raw_html = b"<html><head><title>Yiyuan Zhang</title></head><body><h1>Yiyuan Zhang</h1></body></html>"
+    raw_html = b"<html><head><title>Yiyuan Zhang</title></head><body><h1>Yiyuan Zhang</h1><p>Research scientist studying reliable machine learning.</p></body></html>"
 
     def fake_http_fetch(url, *, headers, timeout=30):
         if url == profile_url:

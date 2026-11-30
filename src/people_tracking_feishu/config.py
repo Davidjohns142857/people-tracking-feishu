@@ -456,7 +456,7 @@ def _validate_clock(value: Any, *, name: str) -> str:
 def _validate_schedule(value: Any) -> None:
     if not isinstance(value, dict):
         raise ConfigError("schedule must be an object")
-    unknown = sorted(set(value) - {"timezone", "scan", "daily_digest", "weekly_digest"})
+    unknown = sorted(set(value) - {"timezone", "scan", "daily_digest", "weekly_digest", "control_page"})
     if unknown:
         raise ConfigError(f"schedule has unsupported fields: {', '.join(unknown)}")
     timezone_name = value.get("timezone")
@@ -469,6 +469,20 @@ def _validate_schedule(value: Any) -> None:
     cadence = value.get("scan", "weekly")
     if cadence not in SCAN_CADENCES:
         raise ConfigError("schedule.scan must be hourly, daily, or weekly")
+    if "control_page" in value:
+        control = value["control_page"]
+        if not isinstance(control, dict) or set(control) - {"enabled", "source_id", "interval_minutes"}:
+            raise ConfigError("schedule.control_page must contain enabled, source_id and optional interval_minutes")
+        if type(control.get("enabled", False)) is not bool:
+            raise ConfigError("schedule.control_page.enabled must be a boolean")
+        source_id = control.get("source_id")
+        if (control.get("enabled") or source_id is not None) and (
+            not isinstance(source_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", source_id)
+        ):
+            raise ConfigError("schedule.control_page.source_id must be a stable source ID")
+        minutes = control.get("interval_minutes", 15)
+        if type(minutes) is not int or not 15 <= minutes <= 60:
+            raise ConfigError("schedule.control_page.interval_minutes must be an integer from 15 to 60")
     _validate_clock(value.get("daily_digest", "18:00"), name="schedule.daily_digest")
     weekly = value.get("weekly_digest", "MON 08:30")
     if not isinstance(weekly, str):
@@ -604,6 +618,12 @@ def validate_config(payload: dict[str, Any], *, require_complete: bool = False) 
             if urlparse(api_url).scheme.casefold() != "https":
                 raise ConfigError("People Intel API must use public HTTPS")
     _validate_source_routes(payload.get("source_routes", []))
+    if "conference_watch" in payload:
+        from .conference_watch import validate_windows
+        try:
+            validate_windows(payload["conference_watch"], _validate_public_route_url)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(str(exc)) from exc
     mapping = payload.get("field_mapping")
     if not isinstance(mapping, dict):
         raise ConfigError("field_mapping must be an object")
@@ -753,6 +773,7 @@ def normalize_answers(payload: dict[str, Any]) -> dict[str, Any]:
         "source_routes": (
             [] if payload.get("source_routes") is None else payload.get("source_routes")
         ),
+        "conference_watch": payload.get("conference_watch", []),
         "field_mapping": {**DEFAULT_FIELDS, **(payload.get("field_mapping") or {})},
         "intake": {
             "missing_anchor_policy": "agent_discovery",
