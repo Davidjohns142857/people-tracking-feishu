@@ -43,6 +43,8 @@ python3 scripts/skill_entry.py debug-status --enable --target-kind user --target
 
 ## 本地 HTTP 回归
 
+预验收的完整工作流见[本机验收与重新部署](local-acceptance.md)。在本机请求尚未取得真实线上回执时，停止在线阶段，保留本机成功和线上待接入两个结果。
+
 必须显式提供新的隔离目录和测试身份：
 
 ```bash
@@ -88,7 +90,16 @@ python3 scripts/skill_entry.py validation-profile registration \
    不得将本地 smoke 记录改名后当作生产证据。
    已存在本地 profile 时，可用 `validation-profile bind-origin --root ROOT --public-url URL` 绑定
    正在服务该 public 目录的地址。线上使用 `debug-status --control-source-id SOURCE_ID --json`
-   导出同一测试行的 `registration` 及 `observations`，分别保存这两个 JSON 值后导入本地。
+   导出同一测试行的 `registration`、`observations` 和 `transport_receipts`。分别保存 JSON 值，
+   通过 `record-receipt`、`import-observations`、`import-transports` 导入。抓取回执含运行和
+   观察关联、HTTP、收到的版本和原始正文 SHA-256；304 或失败仍留记录，不能证明重新收到正文。
+
+   手动只读控制页正文并进入正常观察链可用 `control-scan --source-id SOURCE_ID --json`。
+   该命令会写入该测试来源的观察，只接受权威名单上唯一绑定的、已启用的 `[TEST]` Homepage，
+   默认全正文请求，不把其他到期来源混进来。它不是普通 `scan --source-id`。
+   启用自动检查时，在已经取得目标名单回读后，按部署配置增加
+   `schedule.control_page={"enabled":true,"source_id":"SOURCE_ID","interval_minutes":15}`。
+   支持 15–60 分钟，沿用现有宿主任务；上线后同时验收手动一轮和真实到期一次。
 
 4. 在已有、已授权的宿主维护 tick 中定期调用：
 
@@ -100,7 +111,8 @@ python3 scripts/skill_entry.py validation-profile tick \
 remote tick 不代替生产 runner 抓取；它仅依据真实导入的基线与确认记录控制注入周转。
 首次基线未完成或上一项尚未确认时等待；超期必须报告失败停滞，保留原证据，不不断追加新事实。
 返回 `publication_required` 后由 origin 写入/发布并回读，保存
-`event_id/published_at/source_url/evidence_ref`，执行
+`event_id/published_at/source_url/evidence_ref/page_version/body_sha256`。用真实公开回读
+正文计算 SHA-256，和控制页记录核对。执行
 `validation-profile record-publication --root ROOT --input FILE --json`。
 无变化对照也需要发布/读取同一页面的时间凭据，不能用发布前的旧观察来判通过。
 默认远程轮换创业、任职、无变化三种场景；也可显式 `advance --scenario startup` 或
@@ -110,13 +122,17 @@ remote tick 不代替生产 runner 抓取；它仅依据真实导入的基线与
 
 ```bash
 python3 scripts/skill_entry.py validation-profile check \
-  --root /secure/controlled-profile --evidence-source remote --json
+  --root /secure/controlled-profile --evidence-source remote --require-transport --json
+
+python3 scripts/skill_entry.py validation-profile reconcile \
+  --root /secure/controlled-profile --json
 ```
 
-只有健康差分中的受控事实可作为命中，不能以摘要提到注入 ID 作为检测证据；未来观察不能提前
-计入结果，失败抓取不能验证无变化。退出码 `3` 表示失败，`4` 表示检查证据尚不完整；仅
-`status=passed` 表示该范围检查通过。`remote_registration_verified` 和
-`production_scheduler_verified` 不应由回执导入自动改写为独立认证通过。
+一轮识别通过，需要匹配新版正文和健康差分中的受控事实。随后另验确认与时效；对账将发布、
+抓取和观察按版本、正文 SHA-256、run ID 与 observation ID 串联。无变化也必须有本期健康比较。
+旧回执可以作为既有事实的证据，缺正文哈希的版本在严格对账里仍为未完成。
+退出码 `3` 表示失败，`4` 表示证据尚不完整。只有严格检查 `acceptance_ready=true` 且逐版本
+对账通过，才能说明提供的目标宿主回执覆盖这两项验收；这仍是有引用的宿主凭据，并非独立认证。
 
 ## 对已有生产周报取证
 

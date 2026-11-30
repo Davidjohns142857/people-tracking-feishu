@@ -636,6 +636,7 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
     launcher.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     launcher_backup = None
     launcher_changed = False
+    runtime_config, runtime_state = runtime_roots(home)
     runtime_binding = (
         f"export PEOPLE_TRACKING_FEISHU_UPGRADE_RUNTIME={shlex.quote(preview['runtime_mode'])}\n"
         if setup["phase"] == "upgrade" else ""
@@ -648,7 +649,8 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
         "export PYTHONSAFEPATH=1\n"
         f"{runtime_binding}"
         f"export PYTHONPATH={shlex.quote(str(release / 'runtime'))}\n"
-        f"exec {shlex.quote(str(venv / 'bin' / 'python'))} -P -m people_tracking_feishu.cli \"$@\"\n"
+        f"exec {shlex.quote(str(venv / 'bin' / 'python'))} -P -m people_tracking_feishu.cli "
+        f"--config-root {shlex.quote(str(runtime_config))} --state-root {shlex.quote(str(runtime_state))} \"$@\"\n"
     )
     if launcher.exists():
         current = launcher.read_text(encoding="utf-8")
@@ -681,6 +683,8 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
         "venv_quarantine": str(venv_quarantine) if venv_quarantine else None,
         "venv_rebuilt_from_trusted_python": True,
         "launcher": str(launcher),
+        "runtime_config_root": str(runtime_config),
+        "runtime_state_root": str(runtime_state),
         "launcher_backup": str(launcher_backup) if launcher_backup else None,
         "launcher_changed": launcher_changed,
         "skills": skills,
@@ -693,9 +697,7 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
     if setup["phase"] != "fresh":
         smoke_argv = [str(launcher), "upgrade-resume", "--help"]
     else:
-        runtime_config, runtime_state = runtime_roots(home)
-        smoke_argv = [str(launcher), "--config-root", str(runtime_config),
-                      "--state-root", str(runtime_state), "doctor", "--json"]
+        smoke_argv = [str(launcher), "doctor", "--json"]
     smoke = subprocess.run(
         smoke_argv,
         capture_output=True,

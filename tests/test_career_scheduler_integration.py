@@ -78,6 +78,52 @@ def test_career_candidate_leases_review_before_digest_and_is_projected_once(
         state.close()
 
 
+def test_material_candidate_requests_audit_on_an_ordinary_tick(tmp_path, monkeypatch):
+    state, paths, config = runtime(tmp_path)
+    now = datetime.now(timezone.utc)
+    config["runtime"] = {"mode": "openclaw"}
+    config["schedule"]["scan"] = "weekly"
+    _, source_id = add_person(state)
+    item = {
+        "category": "project",
+        "before": "Lumen (private beta)",
+        "after": "Lumen (public release)",
+    }
+    initial = (now - timedelta(days=8)).isoformat()
+    eligible = now - timedelta(minutes=1)
+    signal = {
+        "signal_id": "lumen-release",
+        "action": "modification",
+        "item": item,
+        "first_observed_at": initial,
+        "observations": 2,
+        "fact": {
+            "family": "release", "status": "released",
+            "subject": "Lumen", "evidence_text": item["after"],
+        },
+    }
+    add_observation(
+        state, source_id=source_id, observed_at=eligible, decision_status="candidate",
+        delta={"modifications": [item], "material_signals": [signal], "routed_material_items": [signal]},
+    )
+    state.db.execute("UPDATE observations SET health_status='healthy'")
+    state.db.commit()
+    state.set_meta("scheduler_last_scan_at", now.isoformat())
+    state.close()
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "_digest_due_now", lambda *args: False)
+    monkeypatch.setattr(cli, "has_due_source_work", lambda *args, **kwargs: False)
+    monkeypatch.setattr(cli, "_queue_scheduled_authoritative_roster_refresh", lambda *args: None)
+
+    result = cli.command_schedule_tick(argparse.Namespace(lark_cli=None), paths)
+    action = next(a for a in result["actions"] if a["operation"] == "execution_agent_review")
+    assert action["kind"] == "material"
+    bundle = json.loads(Path(action["payload_file"]).read_text())
+    request, = bundle["requests"]
+    assert request["evidence"]["observed_at"] == initial
+    assert datetime.fromisoformat(request["evidence"]["material_fact"]["eligible_at"]) == eligible
+
+
 def test_scheduled_search_requires_fact_review_then_enters_weekly_with_source(
     tmp_path, monkeypatch
 ):

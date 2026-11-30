@@ -1865,6 +1865,7 @@ class PortableState:
         run_id: str | None = None,
         source_id: str | None = None,
         person_key: str | None = None,
+        commit: bool = True,
     ) -> dict[str, Any]:
         """Append an immutable source event, while allowing editorial state updates.
 
@@ -1903,7 +1904,8 @@ class PortableState:
                 now,
             ),
         )
-        self.db.commit()
+        if commit:
+            self.db.commit()
         event = self.event(event_id)
         assert event is not None
         return event
@@ -1992,6 +1994,7 @@ class PortableState:
         event_id: str,
         evidence_hash: str,
         request: dict[str, Any],
+        commit: bool = True,
     ) -> dict[str, Any]:
         if not self.event(event_id):
             raise ValueError("agent review event is unknown")
@@ -2005,7 +2008,8 @@ class PortableState:
                ON CONFLICT(request_id) DO NOTHING""",
             (request_id, event_id, evidence_hash, encoded, now, now),
         )
-        self.db.commit()
+        if commit:
+            self.db.commit()
         row = self.db.execute(
             "SELECT * FROM agent_review_requests WHERE request_id=?", (request_id,)
         ).fetchone()

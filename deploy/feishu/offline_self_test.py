@@ -12,6 +12,11 @@ from time import perf_counter
 
 
 ROOT = Path(__file__).resolve().parent
+# A verified package remains byte-for-byte verifiable after local self-tests.
+sys.dont_write_bytecode = True
+if sys.version_info < (3, 11):
+    print(json.dumps({"ok": False, "error": "Use Python 3.11 or 3.12 for the packaged local acceptance."}))
+    raise SystemExit(2)
 sys.path.insert(0, str(ROOT / "runtime"))
 WHEEL_RUNTIME = tempfile.TemporaryDirectory(prefix="people-tracking-feishu-wheels-")
 for wheel in sorted((ROOT / "vendor" / "wheels").glob("*.whl")):
@@ -77,6 +82,49 @@ def main() -> int:
                 or (_ for _ in ()).throw(AssertionError("unexpected decision sequence"))
             ),
         )
+
+        def material_fact_before_page_confirmation() -> None:
+            state = PortableState(root / "material-fact.sqlite3")
+            try:
+                url = "https://synthetic.invalid/material"
+                person = state.tracker.add_person("Synthetic Reporter", urls=[url])
+                source_id = person["sources"][0]["source_id"]
+                decisions = []
+                for day, status, extra in (
+                    (1, "Private beta", ""),
+                    (2, "Public release", ""),
+                    (3, "Public release", "<p>Current work includes longer examples.</p>"),
+                ):
+                    run_id = state.tracker.start_run("offline material fact", purpose="production")
+                    decisions.append(state.tracker.observe(
+                        run_id, source_id,
+                        FetchObservation(
+                            body=(
+                                "<html><title>Synthetic Reporter</title><main>"
+                                "<h1>Synthetic Reporter</h1><h2>Projects</h2>"
+                                f'<p><a href="https://synthetic.invalid/lumen">Project Lumen ({status})</a></p>'
+                                "<p>I study benchmarking for large distributed software projects.</p>"
+                                f"{extra}</main></html>"
+                            ),
+                            status_code=200, final_url=url,
+                            observed_at=f"2026-09-0{day}T01:00:00+00:00",
+                        ),
+                    ))
+                    state.tracker.complete_run(run_id)
+                assert decisions[0].status == "baseline" and not decisions[0].material_signals
+                assert decisions[1].status == "candidate" and len(decisions[1].material_signals) == 1
+                assert not decisions[2].material_signals
+                window = {"window_start": "2026-09-01T00:00:00Z", "window_end": "2026-09-04T00:00:00Z"}
+                materialize_window_events(state, **window, expedited_only=True)
+                materialize_window_events(state, **window)
+                requests = build_agent_review_bundle(state)["requests"]
+                material = [r for r in requests if r["evidence"].get("material_fact")]
+                assert len(material) == 1 and material[0]["evidence"]["material_fact"]["status"] == "released"
+                assert not state.unreported_public_events(through=window["window_end"])
+            finally:
+                state.close()
+
+        case("material_fact_before_page_confirmation", material_fact_before_page_confirmation)
 
         def inline_secret() -> None:
             try:

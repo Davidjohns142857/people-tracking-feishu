@@ -36,6 +36,8 @@ def is_publication(event: dict[str, Any]) -> bool:
     p = event["payload"]
     if _is_career(event):
         return False
+    if (p.get("material_fact") or {}).get("family") not in {None, "unclassified"}:
+        return False
     return str(
         (p.get("raw_item") or {}).get("category", "")
     ).casefold() == "publication" or str(
@@ -209,7 +211,9 @@ def render_tiered_message(
     ranked = sorted(
         items,
         key=lambda i: (
-            not _is_career(by_id[i["event_id"]]), -i["importance"], i["event_id"]
+            not _is_career(by_id[i["event_id"]]),
+            (by_id[i["event_id"]]["payload"].get("material_fact") or {}).get("family") != "finance",
+            -i["importance"], i["event_id"],
         ),
     )
     nonpapers = [i for i in ranked if not is_publication(by_id[i["event_id"]])]

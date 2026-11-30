@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .debug_status import is_debug_name, record_fetch
+from .debug_status import is_debug_name, record_fetch, link_fetch_observation, control_binding
 
 import hashlib
 import json
@@ -554,6 +554,43 @@ def _scan_validation(
     }
 
 
+def control_source_due(state: PortableState, config: dict[str, Any], *, now: datetime) -> bool:
+    """Opt-in cadence for one authority-bound control page, including recovery cooldown.
+
+    The caller must first finish the normal authoritative sync gates. This function
+    never makes the production roster authoritative or marks a scan completed.
+    """
+    policy = config.get("schedule", {}).get("control_page") or {}
+    if not policy.get("enabled"):
+        return False
+    interval = policy.get("interval_minutes", 15)
+    if type(interval) is not int or interval not in range(15, 61):
+        raise ValueError("control_page.interval_minutes must be between 15 and 60")
+    source = control_binding(state, config, policy.get("source_id", ""))
+    queue = state.get_meta("network_recovery_queue", {})
+    if _recovery_deferral(queue.get(source["source_id"], {}), now=now):
+        return False
+    fetch = state.get_meta("control_debug_fetch:" + source["source_id"], {})
+    last = _parse_iso_time(fetch.get("attempted_at"))
+    # A normal scan counts as the latest control attempt, even if its parser failed.
+    if last and now - last < timedelta(minutes=interval):
+        return False
+    return True
+
+
+def scan_control_source(
+    state: PortableState, paths: RuntimePaths, config: dict[str, Any], *,
+    source_id: str, force_full_fetch: bool = True,
+) -> dict[str, Any]:
+    """Run the normal observation chain for exactly one enrolled test source."""
+    binding = control_binding(state, config, source_id)
+    result = scan_due(state, paths, config, source_ids=[source_id], strict_source_ids=True,
+                      source_kinds=["homepage"], force_full_fetch=force_full_fetch)
+    result["control_source"] = {"source_id": source_id, "record_id": binding["record_id"],
+                                "source_ref": binding["source_ref"], "scope": "targeted_test_source"}
+    return result
+
+
 def scan_due(
     state: PortableState,
     paths: RuntimePaths,
@@ -563,6 +600,7 @@ def scan_due(
     force_full_fetch: bool = False,
     source_kinds: list[str] | tuple[str, ...] | None = None,
     source_ids: list[str] | tuple[str, ...] | None = None,
+    strict_source_ids: bool = False,
     max_error_rate: float = 0.10,
     homepage_retries: int = 1,
     homepage_backoff_seconds: float = _HOMEPAGE_RETRY_BACKOFF_SECONDS,
@@ -579,11 +617,6 @@ def scan_due(
     # No credential is read and no model/API is instantiated; grey-zone evidence
     # is exported for the Agent executing the Skill at report preparation time.
     _assert_execution_agent_review_policy(config)
-    tracker_run = state.tracker.start_run("feishu-portable-scan")
-    runtime_run = state.begin_run("scan")
-    started = perf_counter()
-    timing: dict[str, float] = {}
-    opportunities: dict[str, int] = {}
     enabled_sources = [
         {**source, "person_key": person["person_key"], "canonical_name": person["canonical_name"]}
         for person in state.tracker.list_people()
@@ -592,7 +625,13 @@ def scan_due(
         and source.get("kind") in selected_kinds
     ]
     explicitly_selected = {str(value) for value in source_ids or [] if str(value)}
-    if force_all:
+    if strict_source_ids:
+        if force_all or not explicitly_selected:
+            raise ValueError("strict source selection requires source IDs and forbids force_all")
+        selected_sources = [s for s in enabled_sources if s["source_id"] in explicitly_selected]
+        if {s["source_id"] for s in selected_sources} != explicitly_selected:
+            raise ValueError("strict source selection contains a missing or disabled source")
+    elif force_all:
         selected_sources = enabled_sources
     else:
         due = [
@@ -617,6 +656,11 @@ def scan_due(
                 str(item.get("source_id") or ""),
             ),
         )
+    tracker_run = state.tracker.start_run("feishu-portable-scan")
+    runtime_run = state.begin_run("scan")
+    started = perf_counter()
+    timing: dict[str, float] = {}
+    opportunities: dict[str, int] = {}
     budget_now = datetime.now(timezone.utc)
     recovery = RecoveryManager(state, tracker_run)
     recovery.metrics["retry_not_due"] = 0
@@ -633,6 +677,15 @@ def scan_due(
     selected_sources, scholar_budget = _apply_scholar_run_budget(
         state, selected_sources, config, now=budget_now
     )
+    # All selection paths use the same identity and confirmed-baseline context.
+    # person().sources and list_due_sources expose different projections.
+    fetch_context = {
+        row["source_id"]: dict(row) for row in state.db.execute(
+            """SELECT s.source_id,s.snapshot_json,p.aliases_json,p.profile_json
+               FROM sources s JOIN people p USING(person_key)"""
+        )
+    }
+    selected_sources = [{**source, **fetch_context.get(source["source_id"], {})} for source in selected_sources]
     sources, full_fetch_planned = _prepare_fetches(
         selected_sources,
         force_full_fetch=force_full_fetch,
@@ -668,6 +721,7 @@ def scan_due(
             fetch_started = perf_counter()
             debug_fetch = source.get("kind") == "homepage" and is_debug_name(source.get("canonical_name", ""))
             debug_attempted_at = datetime.now(timezone.utc).isoformat() if debug_fetch else None
+            debug_receipt_id = None
             try:
                 observation, retries, waited = _fetch_with_policy(
                     source,
@@ -679,7 +733,7 @@ def scan_due(
                 observation = recovery.recover(source, observation, _fetch)
             except Exception as exc:
                 if debug_attempted_at:
-                    record_fetch(state, source, debug_attempted_at, None)
+                    record_fetch(state, source, debug_attempted_at, None, run_id=tracker_run)
                 observation_errors.append(
                     {
                         "source_id": source["source_id"],
@@ -695,7 +749,7 @@ def scan_due(
                     perf_counter() - fetch_started
                 )
             if debug_attempted_at:
-                record_fetch(state, source, debug_attempted_at, observation)
+                debug_receipt_id = record_fetch(state, source, debug_attempted_at, observation, run_id=tracker_run)
             if source.get("kind") == "scholar":
                 if int(observation.status_code or 0) == 429:
                     scholar_budget["stopped_on_429"] = True
@@ -725,6 +779,9 @@ def scan_due(
                     timing_sink=timing,
                     ai_usage_sink=opportunities,
                 )
+                if debug_receipt_id:
+                    link_fetch_observation(state, debug_receipt_id, run_id=tracker_run,
+                                           source_id=source["source_id"], observed_at=observation.observed_at)
             except Exception as exc:
                 observation_errors.append(
                     {
@@ -814,6 +871,7 @@ def scan_due(
             "force_full_fetch": force_full_fetch,
             "source_kinds": list(selected_kinds),
             "explicit_source_ids": sorted(explicitly_selected),
+            "strict_source_ids": strict_source_ids,
             "full_fetch_planned": full_fetch_planned,
             "full_fetch_attempted": full_fetch_attempted,
             "homepage_planned": homepage_planned,
