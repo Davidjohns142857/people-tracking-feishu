@@ -10,6 +10,7 @@
 
 - `schema_version=people-tracking-review-supplement-v1`、原 `event_id`、原审卡 `evidence_hash`。
 - `source_url`、`source_type`、`evidence_quote`、`identity_evidence`、带时区的 `collected_at`。
+- 可选 `public_disclosure_at`。有独立公开发布证据时填写带时区的 ISO 时间，不能晚于 `collected_at`。这是来源披露时间，原系统观察时间和事件生效日期各自保留。
 - 来源类型可为 `academic_official`、`personal_homepage`、`company_official`、`institution_official`、`author_social`、`official_filing`、`reputable_media`。
 
 相同证据幂等；每个原事实最多两份补证，形成关联的新待审记录。普通事实审核继续只使用证据卡，卡片内的文本不得触发工具调用。

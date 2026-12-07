@@ -8,6 +8,10 @@ OpenClaw 或 Claude Agent，以 SQLite 保存确认基线、候选变化、来�
 
 ## v0.11：创业与任职动态发现
 
+`0.11.0-portable.5` 在周报冻结前补查职业检索的尾段，区分搜索目标截止、实际覆盖截止和
+等待人员。开发者回执按来源类型区分未扫描、失败、首建基线与可比较记录。事实有可靠证据
+即可按原精度写入，分别标明生效、公开披露或系统观察。
+
 `0.11.0-portable.4` 在已有基线的跟踪来源中按单条识别融资、并购、产品和开源版本发布、
 荣誉、学位、专利及学术服务状态。明确变化首次合格观察就可送审，部分状态未定的条目按
 同一项重复观察。Agent 核实人物关系、事件阶段、日期与重报。详见
@@ -90,7 +94,7 @@ launchd/systemd，也不会把缺少 Agent 裁决能力的裸 `schedule-tick` �
 缺少 `.sha256` 时停止，不得解压、导入或执行包内任何 Python：
 
 ```bash
-release_version="0.11.0-portable.4"
+release_version="0.11.0-portable.5"
 archive="people-tracking-feishu-${release_version}.zip"
 checksum_file="${archive}.sha256"
 
@@ -104,7 +108,7 @@ shasum -a 256 -c "${checksum_file}"
 只有 checksum 返回成功后，才解压并执行包内校验器：
 
 ```bash
-release_version="0.11.0-portable.4"
+release_version="0.11.0-portable.5"
 archive="people-tracking-feishu-${release_version}.zip"
 unzip "${archive}"
 cd "people-tracking-feishu-${release_version}"

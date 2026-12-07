@@ -11,12 +11,22 @@ from people_tracking_feishu import cli, recovery, tracking
 from people_tracking_feishu.config import secure_write_json
 from people_tracking_feishu.digest_editor import (
     apply_editorial_review,
+    editorial_request,
     render_tiered_message,
 )
-from people_tracking_feishu.reporting import _markdown_plain_text
+from people_tracking_feishu.reporting import (
+    REVIEW_SUPPLEMENT_SCHEMA,
+    _markdown_plain_text,
+    apply_agent_review_decisions,
+    apply_review_supplement,
+    build_agent_review_bundle,
+    materialize_window_events,
+    render_public_report,
+    resolve_report_window,
+)
 from people_tracking_feishu.state import PortableState
 from test_feishu_portable import _enabled_scan_config
-from test_reporting_v09 import runtime
+from test_reporting_v09 import add_observation, add_person, runtime
 
 _real_diagnose_dns = recovery.diagnose_dns
 
@@ -80,6 +90,127 @@ def decision(action):
             for e in request["events"]
         ],
     }
+
+
+def _approve_homepage_career(state, *, verdict="publish"):
+    bundle = build_agent_review_bundle(state)
+    request, = bundle["requests"]
+    assert "solely because" in bundle["instructions"]
+    return request, apply_agent_review_decisions(
+        state,
+        {
+            "schema_version": bundle["schema_version"],
+            "review_snapshot_id": bundle["review_snapshot"]["snapshot_id"],
+            "decided_by": "execution-agent:test",
+            "decisions": [{
+                "request_id": request["request_id"],
+                "evidence_hash": request["evidence_hash"],
+                "evidence_ids": [request["evidence"]["event_id"]],
+                "decision": verdict,
+                "change_type": "position_added",
+                "headline": "主页披露新职位",
+                "what_changed": "个人主页列出 Example 的研究员任职。",
+                "why_material": "本人公开主页支持任职，日期保留来源精度。",
+                "confidence": 0.95,
+            }],
+        },
+    )
+
+
+def _observe_homepage_career(state, *, suffix=""):
+    _, source_id = add_person(state)
+    observed = datetime(2026, 12, 2, 1, 0, tzinfo=timezone.utc)
+    add_observation(
+        state,
+        source_id=source_id,
+        observed_at=observed,
+        decision_status="changed",
+        delta={"additions": [{"category": "position", "text": f"Research Scientist @ Example {suffix}"}]},
+    )
+    result = materialize_window_events(
+        state, window_start="2026-11-29T16:00:00+00:00", window_end=observed.isoformat(),
+    )
+    assert result["pending_review"] == 1
+    return observed
+
+
+@pytest.mark.parametrize(("extra", "expected_date", "expected_label"), [
+    ("Dec. 2026 – Present", "2026-12", "生效 2026-12"),
+    ("", None, "生效日期未披露"),
+])
+def test_homepage_career_month_or_unknown_remains_in_weekly(
+    tmp_path, extra, expected_date, expected_label
+):
+    state, _, _ = runtime(tmp_path)
+    try:
+        observed = _observe_homepage_career(state, suffix=extra)
+        _approve_homepage_career(state)
+        cutoff = datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc)
+        window = resolve_report_window(
+            state, audience="public", output_kind="weekly", timezone_name="Asia/Shanghai", at=cutoff,
+        )
+        event, = events = state.unreported_public_events(through=window.end, output_kind="weekly")
+        assert event["payload"]["career_timing"] == {
+            "effective_date": expected_date,
+            "disclosed_at": None,
+            "observed_at": observed.isoformat(),
+        }
+        report = render_public_report(window, events)
+        assert expected_label in report and f"系统观察 {observed.isoformat()}" in report
+        assert "公告 2026-12-02" not in report and "生效 2026-12-01" not in report
+        request = editorial_request({"delivery_key": "test", "events": events})
+        assert request["events"][0]["career_timing"]["effective_date"] == expected_date
+        compact = render_tiered_message(
+            events, [{"event_id": event["event_id"], "importance": 99,
+                      "summary": "个人主页列出 Example 的研究员任职。", "award_note": ""}],
+            "https://example.org/report",
+        )
+        assert "Top1" in compact and expected_label in compact
+    finally:
+        state.close()
+
+
+def test_review_supplement_preserves_disclosure_separately_from_career_dates(tmp_path):
+    state, _, _ = runtime(tmp_path)
+    try:
+        observed = _observe_homepage_career(state, suffix="Dec. 2026 – Present")
+        request, _ = _approve_homepage_career(state, verdict="defer")
+        supplement = {
+            "schema_version": REVIEW_SUPPLEMENT_SCHEMA,
+            "event_id": request["evidence"]["event_id"],
+            "evidence_hash": request["evidence_hash"],
+            "source_url": "https://example.org/page-deployment/1",
+            "source_type": "personal_homepage",
+            "evidence_quote": "Version published at 2026-12-01T22:43:54+08:00 announces the role.",
+            "identity_evidence": "The deployment is bound to the verified personal homepage.",
+            "public_disclosure_at": "2026-12-01T22:43:54+08:00",
+            "collected_at": "2026-12-04T01:02:03+00:00",
+        }
+        with pytest.raises(ValueError, match="public_disclosure_at"):
+            apply_review_supplement(state, {**supplement, "public_disclosure_at": "2026-12-01"})
+        with pytest.raises(ValueError, match="public_disclosure_at"):
+            apply_review_supplement(
+                state, {**supplement, "public_disclosure_at": "2026-12-05T20:00:00+00:00"}
+            )
+        recorded = apply_review_supplement(state, supplement)
+        assert apply_review_supplement(state, supplement)["reused"]
+        new_request, _ = _approve_homepage_career(state)
+        assert new_request["evidence"]["event_id"] == recorded["event_id"]
+        event = state.event(recorded["event_id"])
+        assert event["payload"]["career_timing"] == {
+            "effective_date": "2026-12",
+            "disclosed_at": supplement["public_disclosure_at"],
+            "observed_at": observed.isoformat(),
+        }
+        window = resolve_report_window(
+            state, audience="public", output_kind="weekly", timezone_name="Asia/Shanghai",
+            at=datetime(2026, 12, 7, 1, 0, tzinfo=timezone.utc),
+        )
+        markdown = render_public_report(window, [event])
+        assert "生效 2026-12" in markdown and "公告 2026-12-01T22:43:54+08:00" in markdown
+        assert f"系统观察 {observed.isoformat()}" in markdown
+    finally:
+        state.close()
 
 
 def test_weekly_default_editor_document_then_linked_message_exact_once(

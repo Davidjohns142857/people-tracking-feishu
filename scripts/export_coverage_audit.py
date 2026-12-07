@@ -23,9 +23,9 @@ FIELDS = {
     "people": "person_key created_at".split(),
     "sources": "source_id person_key kind tracking_enabled cadence_days health_status".split(),
     "source_roster_records": "person_key status".split(),
-    "observations": "observation_id run_id source_id observed_at health_status decision_status confirmation_count confirmations_required delta_json".split(),
+    "observations": "observation_id run_id source_id observed_at health_status decision_status confirmation_count confirmations_required delta_json quality_json".split(),
     "runs": "run_id started_at completed_at status purpose".split(),
-    "runtime_runs": "run_id action status started_at completed_at".split(),
+    "runtime_runs": "run_id action status started_at completed_at metrics_json".split(),
     "event_ledger": "event_id audience event_type occurred_at source_id person_key disposition reason_code updated_at".split(),
     "agent_review_requests": "request_id event_id status created_at updated_at decision_json".split(),
     "report_items": "event_id report_key".split(),
@@ -35,7 +35,16 @@ KINDS = {"homepage", "linkedin", "github", "scholar"}
 CAREER_KINDS = {"homepage", "linkedin"}
 HEALTH = {"healthy", "blocked", "degraded", "gone", "never_checked", "transport_error", "rate_limited"}
 DECISIONS = {"baseline", "unchanged", "noise", "candidate", "changed", "ambiguous", "binding_review", "binding_conflict", "source_issue", "source_issue_pending", "parser_anomaly"}
-COMPARABLE = {"baseline", "unchanged", "noise", "candidate", "changed"}
+COMPARABLE = {"unchanged", "noise", "candidate", "changed"}
+ERROR_DECISIONS = {"source_issue", "source_issue_pending", "parser_anomaly", "binding_review", "binding_conflict"}
+SCAN_COVERAGE_FIELDS = (
+    "enabled", "due_or_requested", "planned", "attempted", "observed", "failed",
+    "healthy_baselines", "healthy_comparable", "healthy_without_comparison", "not_planned",
+    "deferred_before_plan", "planned_not_attempted",
+)
+SCAN_COVERAGE_STATUSES = {
+    "no_enabled_sources", "not_selected", "not_due_or_requested", "not_attempted", "failed", "partial", "checked",
+}
 DISPOSITIONS = {"publish", "suppress", "pending_review", "developer"}
 RUN_STATUSES = {"running", "completed", "partial", "failed", "cancelled"}
 RUNTIME_ACTIONS = {"scan", "scheduler_agent_required", "master_bridge_pending", "roster_sync", "visible_master_sync"}
@@ -56,9 +65,9 @@ REASONS = {
 LIMITATIONS = [
     "Current registered/enabled/roster-active counts describe the database at export time, not historical enrollment at the cutoff. Historical registration and enablement are unavailable.",
     "Cutoff health and last-check times come only from retained production observations at or before until; current sources.health_status/last_checked_at/next_check_at are never used as historical evidence.",
-    "Overdue is an explicit counterfactual using the current cadence and latest retained check at cutoff; the historical cadence, original due plan and actual scheduler eligibility are unavailable.",
+    "Overdue is a counterfactual using current cadence and the latest retained check. Historical cadence and roster are unavailable. Per-kind plans and attempts are available only in individual scan receipts that saved those counts.",
     "Homepage/LinkedIn are potential career channels, not proof that Experience/employment sections were returned or parsed. News/social/name searches are outside the four registered-source channels.",
-    "Comparable means healthy with baseline/unchanged/noise/candidate/changed. It does not prove every relevant page section was present; failures and parser/identity anomalies are excluded.",
+    "Comparable retained observations are healthy unchanged/noise/candidate/changed decisions without a recorded unusable quality flag. Legacy and conditional observations may lack quality metadata. Healthy baseline creation is separate. Decision labels do not establish every relevant page section was present.",
     "Candidate reset clues compare retained rows/counts/deltas only; they do not establish first-ever discovery, continuity of an individual fact, or the real event date.",
     "Ledger occurred_at is used solely as ledger selection time. Older runtimes store the confirming observation time there, not the event occurrence time.",
     "Review/event dispositions are current mutable stored values. Historical dispositions at until are unavailable unless a separate immutable decision history is provided.",
@@ -110,6 +119,36 @@ def safe_number(value):
     return value if type(value) in (int, float) and value == value and abs(value) != float("inf") else None
 
 
+def scan_coverage_receipt(value):
+    """Export only named aggregate fields from a recorded scan."""
+
+    try:
+        metrics = json.loads(value or "{}")
+        coverage = metrics["validation"]["coverage_by_kind"]
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not isinstance(coverage, dict):
+        return None
+    sanitized = {}
+    for kind in sorted(KINDS & coverage.keys()):
+        row = coverage[kind]
+        if not isinstance(row, dict):
+            continue
+        rate = safe_number(row.get("error_rate"))
+        sanitized[kind] = {
+            **{
+                field: row[field] if type(row.get(field)) is int and row[field] >= 0 else None
+                for field in SCAN_COVERAGE_FIELDS
+            },
+            "error_rate": rate if rate is not None and 0 <= rate <= 1 else None,
+            "exceeds_error_limit": row.get("exceeds_error_limit") if type(row.get("exceeds_error_limit")) is bool else None,
+            "status": (
+                enum(row["status"], SCAN_COVERAGE_STATUSES) if isinstance(row.get("status"), str) else "unknown"
+            ),
+        }
+    return sanitized if sanitized else None
+
+
 def delta_fingerprint(value):
     try:
         parsed = json.loads(value) if value else None
@@ -119,6 +158,14 @@ def delta_fingerprint(value):
         return hashlib.sha256(encoded.encode()).hexdigest()
     except (TypeError, ValueError):
         return None
+
+
+def retained_quality_usable(value):
+    try:
+        quality = json.loads(value or "{}")
+        return not isinstance(quality, dict) or quality.get("usable") is not False
+    except (TypeError, ValueError):
+        return True
 
 
 class AuditDatabase:
@@ -180,6 +227,7 @@ class AuditDatabase:
                 unknown_purpose += 1
             row["_time"] = maybe_time(row["observed_at"])
             if row["_time"]:
+                row["_usable"] = retained_quality_usable(row["quality_json"])
                 usable_observations.append(row)
         usable_observations.sort(key=lambda r: (r["_time"], str(r["observation_id"])))
         window_obs = [r for r in usable_observations if start < r["_time"] <= end]
@@ -194,7 +242,13 @@ class AuditDatabase:
         obs_counts_known = observations is not None
 
         def comparable(row):
-            return row["health_status"] == "healthy" and row["decision_status"] in COMPARABLE
+            return row["health_status"] == "healthy" and row["decision_status"] in COMPARABLE and row["_usable"]
+
+        def baseline(row):
+            return row["health_status"] == "healthy" and row["decision_status"] == "baseline" and row["_usable"]
+
+        def failed(row):
+            return row["decision_status"] in ERROR_DECISIONS or row["health_status"] not in {None, "healthy"}
 
         registry_kinds = {}
         for kind in sorted(KINDS):
@@ -220,6 +274,9 @@ class AuditDatabase:
         }
         observed_source_ids = {o["source_id"] for o in window_obs}
         comparable_sources = {o["source_id"] for o in window_obs if comparable(o)} if health_known else set()
+        baseline_sources = {o["source_id"] for o in window_obs if baseline(o)} if health_known else set()
+        failed_sources = {o["source_id"] for o in window_obs if failed(o)} if health_known else set()
+        enabled_ids = {s["source_id"] for s in enabled_sources}
         observed_people = {source_map[s]["person_key"] for s in observed_source_ids if s in source_map}
         comparable_people = {source_map[s]["person_key"] for s in comparable_sources if s in source_map}
         window = {
@@ -228,12 +285,26 @@ class AuditDatabase:
             "people_observed": len(observed_people) if obs_counts_known and sources is not None else None,
             "healthy_comparable_sources": len(comparable_sources) if health_known else None,
             "healthy_comparable_people": len(comparable_people) if health_known and sources is not None else None,
-            "current_enabled_sources_not_observed": len({s["source_id"] for s in enabled_sources} - observed_source_ids) if enabled_known and obs_counts_known else None,
+            "healthy_baseline_sources": len(baseline_sources) if health_known else None,
+            "sources_with_failed_observations": len(failed_sources) if health_known else None,
+            "current_enabled_sources_not_observed": len(enabled_ids - observed_source_ids) if enabled_known and obs_counts_known else None,
             "observation_status_counts": counts(enum(o["decision_status"], DECISIONS) for o in window_obs) if self.has("observations", ("decision_status",)) else None,
             "excluded_nonproduction_observations_through_until": excluded_nonproduction,
             "observations_with_unknown_run_purpose_through_until": unknown_purpose,
             "production_filter": "recorded production plus separately counted unknown-purpose rows" if production_filter else "unavailable; includes retained rows with unknown purpose",
         }
+        window_kinds = {}
+        for kind in sorted(KINDS):
+            ids = {s["source_id"] for s in sources or [] if s["kind"] == kind}
+            window_kinds[kind] = {
+                "current_enabled_sources": len(ids & enabled_ids) if enabled_known else None,
+                "sources_observed": len(ids & observed_source_ids) if obs_counts_known and sources is not None else None,
+                "healthy_baseline_sources": len(ids & baseline_sources) if health_known and sources is not None else None,
+                "healthy_comparable_sources": len(ids & comparable_sources) if health_known and sources is not None else None,
+                "sources_with_failed_observations": len(ids & failed_sources) if health_known and sources is not None else None,
+                "current_enabled_sources_not_observed": len((ids & enabled_ids) - observed_source_ids) if enabled_known and obs_counts_known else None,
+            }
+        window["by_source_kind"] = window_kinds
         funnel = {status: sum(o["decision_status"] == status for o in window_obs) if self.has("observations", ("decision_status",)) else None
                   for status in ("baseline", "unchanged", "noise", "source_issue", "source_issue_pending", "parser_anomaly", "binding_review", "binding_conflict", "ambiguous", "candidate", "changed")}
         source_diagnostics = []
@@ -269,6 +340,7 @@ class AuditDatabase:
                 "current_health_status": enum(source["health_status"], HEALTH) if source["health_status"] is not None else None,
                 "current_cadence_days": cadence,
                 "observations_in_window": len(period) if obs_counts_known else None,
+                "healthy_baseline_in_window": any(baseline(o) for o in period) if health_known else None,
                 "healthy_comparable_in_window": any(comparable(o) for o in period) if health_known else None,
                 "last_observed_at_as_of_until": last["_time"].isoformat() if last else None,
                 "last_health_as_of_until": enum(last["health_status"], HEALTH) if last and health_known else None,
@@ -372,7 +444,11 @@ class AuditDatabase:
             "diagnostics": [{"run": anonymous("R", r["run_id"]), "action": portable_action(r["action"]),
                              "current_status": enum(r["status"], RUN_STATUSES),
                              "started_at": timestamp(r["started_at"]).isoformat(),
-                             "completed_at_by_until": timestamp(r["completed_at"]).isoformat() if maybe_time(r["completed_at"]) and timestamp(r["completed_at"]) <= end else None}
+                             "completed_at_by_until": timestamp(r["completed_at"]).isoformat() if maybe_time(r["completed_at"]) and timestamp(r["completed_at"]) <= end else None,
+                             "scan_coverage_by_kind": (
+                                 scan_coverage_receipt(r["metrics_json"])
+                                 if r["action"] == "scan" and maybe_time(r["completed_at"]) and timestamp(r["completed_at"]) <= end else None
+                             )}
                             for r in sorted(portable_window, key=lambda r: (timestamp(r["started_at"]), str(r["run_id"])))],
         }
         return {"schema_version": SCHEMA,

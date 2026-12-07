@@ -223,7 +223,9 @@ python3 scripts/skill_entry.py digest --kind weekly --apply --json
 固定来源扫描之外，每周使用当前宿主 Agent 的公开网页工具查找过去365天有活动证据的
 活跃跟踪人物的创立/加入初创公司、任职单位、职位和核心角色变化。按
 [职业动态发现契约](references/career-discovery.md) 执行；不新增外部模型 API，不把网页检查
-时间当成“人物活跃”或“任职生效”证据。
+时间当成“人物活跃”或“任职生效”证据。首轮以当时的截止分批处理，周报冻结前再分批
+补搜，严格读取每批的 `search_since` 和 `search_until`。若 `weekly_waiting_for_career_search`
+为真，先执行已分配请求、回填并恢复 tick；等待结束后按 CLI 动作继续，覆盖缺口留在开发者侧。
 
 `schedule-tick` 返回 `execution_agent_career_search` 时：
 
