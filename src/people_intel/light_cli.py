@@ -1249,8 +1249,8 @@ def _fetch_registered_alternate(
     )
     if observation.body is None or not 200 <= observation.status_code < 300:
         return observation
-    if _observation_fingerprint(observation):
-        return None
+    if fingerprint := _observation_fingerprint(observation):
+        return _sanitized_access_failure(observation, fingerprint)
     content_type = (observation.content_type or "").casefold()
     raw_route = route == "raw_html" or (
         (urllib.parse.urlsplit(url).hostname or "").casefold()
@@ -1278,25 +1278,55 @@ def _fetch_alternate_routes(
     site_url: str,
     headers: dict[str, str],
     source: dict[str, object] | None = None,
+    attempts: list[dict[str, Any]] | None = None,
+    rate_limited_hosts: set[str] | None = None,
 ) -> FetchObservation | None:
     # Registered order is explicit priority. A 200 shell or another person's
     # page must not prevent a later, usable registered route from being read.
     context = source or {"kind": "homepage", "url": site_url}
+    attempts = [] if attempts is None else attempts
+    rate_limited_hosts = set() if rate_limited_hosts is None else rate_limited_hosts
     for route, url in _alternate_route_specs(config):
+        label = f"registered_{route}"
+        host = _route_host(url)
+        if host in rate_limited_hosts:
+            attempts.append({"route": label, "http_status": None, "outcome": "same_host_rate_limited"})
+            continue
         observation = _fetch_registered_alternate(
             route,
             url,
             site_url=site_url,
             headers=headers,
         )
-        if (
-            observation is not None
-            and observation.body is not None
-            and 200 <= observation.status_code < 300
-            and _route_observation_is_usable(observation, context, alternate=True)
-        ):
+        usable = observation is not None and _route_observation_is_usable(observation, context, alternate=True)
+        attempts.append(_homepage_route_attempt(label, observation, usable=usable))
+        if observation is not None and observation.status_code == 429:
+            rate_limited_hosts.update((host, _route_host(observation.final_url)))
+        if usable:
             return observation
     return None
+
+
+def _route_host(url: str | None) -> str:
+    return (urllib.parse.urlsplit(url or "").hostname or "").casefold()
+
+
+def _homepage_route_attempt(
+    route: str, observation: FetchObservation | None, *, usable: bool = True,
+) -> dict[str, Any]:
+    if observation is None:
+        return {"route": route, "http_status": None, "outcome": "unusable_content"}
+    health, _ = health_status(observation, "homepage")
+    code = observation.status_code
+    if health != "healthy":
+        outcome = health
+    elif code == 304:
+        outcome = "not_modified"
+    elif not usable or observation.body is None:
+        outcome = "unusable_content"
+    else:
+        outcome = "read"
+    return {"route": route, "http_status": code, "outcome": outcome}
 
 
 def _route_observation_is_usable(
@@ -1387,6 +1417,14 @@ def parser() -> argparse.ArgumentParser:
 
 def _fetch(source: dict[str, object]) -> FetchObservation:
     url = str(source["url"])
+    homepage = source.get("kind") == "homepage"
+    route_attempts: list[dict[str, Any]] = []
+
+    def receipt(observation: FetchObservation) -> FetchObservation:
+        if homepage:
+            observation.route_attempts = route_attempts
+        return observation
+
     if _safe_registered_url(url) is None:
         return FetchObservation(
             body=None,
@@ -1437,14 +1475,22 @@ def _fetch(source: dict[str, object]) -> FetchObservation:
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
     }
     request_url = _scholar_tracking_url(url) if source.get("kind") == "scholar" else url
-    force_full_fetch = bool(source.get("_force_full_fetch"))
+    config = _retrieval_config(source)
+    alternate_specs = _alternate_route_specs(config)
+    multiple_representations = homepage and bool(
+        alternate_specs or config.get("follow_meta_refresh") or config.get("preferred_route")
+    )
+    # The legacy source lock stores one validator pair, without the URL that
+    # produced it. A mirror's validator cannot authenticate the main origin.
+    force_full_fetch = bool(source.get("_force_full_fetch")) or multiple_representations
     if source.get("etag") and not force_full_fetch:
         headers["If-None-Match"] = str(source["etag"])
     if source.get("last_modified") and not force_full_fetch:
         headers["If-Modified-Since"] = str(source["last_modified"])
-    config = _retrieval_config(source)
     if config.get("preferred_route") == "westlake_faculty_inline":
-        return _westlake_faculty_inline_projection(url, headers=headers)
+        projected = _westlake_faculty_inline_projection(url, headers=headers)
+        route_attempts.append(_homepage_route_attempt("westlake_faculty_inline", projected))
+        return receipt(projected)
     if config.get("preferred_route") == "wordpress_rest":
         endpoint = str(
             config.get("wordpress_endpoint")
@@ -1462,11 +1508,21 @@ def _fetch(source: dict[str, object]) -> FetchObservation:
             site_name=str(config.get("site_name") or source.get("canonical_name") or url),
             headers={"User-Agent": headers["User-Agent"], "Accept": "application/json"},
         )
+        route_attempts.append(_homepage_route_attempt("wordpress_rest", projected))
         if projected.body is not None:
-            return projected
+            return receipt(projected)
 
     direct = _http_fetch(request_url, headers=headers)
+    unbound_not_modified = multiple_representations and direct.status_code == 304
+    if unbound_not_modified:
+        # An unrequested 304 has no same-route validator to tie it to a body.
+        route_attempts.append({"route": "direct", "http_status": 304, "outcome": "unbound_not_modified"})
+        direct = FetchObservation(
+            body=None, status_code=0, final_url=direct.final_url,
+            error="homepage returned an unconditional 304; previous baseline preserved",
+        )
     direct_fingerprint = _observation_fingerprint(direct)
+    meta_refreshed = False
     if (
         direct.body is not None
         and direct_fingerprint is None
@@ -1484,37 +1540,44 @@ def _fetch(source: dict[str, object]) -> FetchObservation:
             registered_target = _safe_registered_url(target)
             if registered_target:
                 followed = _http_fetch(registered_target, headers=headers)
+                meta_refreshed = True
+                route_attempts.append(_homepage_route_attempt("direct", direct, usable=False))
+                route_attempts.append(_homepage_route_attempt("meta_refresh", followed))
                 if followed.body is not None:
                     followed.retrieval_mode = "meta_refresh"
                     direct = followed
                     direct_fingerprint = _observation_fingerprint(direct)
             else:
                 direct.retrieval_mode = "meta_refresh_rejected"
-    alternate_specs = _alternate_route_specs(config)
     low_quality_shell = (
-        source.get("kind") == "homepage"
+        homepage
         and bool(alternate_specs)
         and direct_fingerprint is None
         and not _route_observation_is_usable(direct, source)
     )
+    if homepage and not meta_refreshed and not unbound_not_modified:
+        route_attempts.append(_homepage_route_attempt("direct", direct, usable=not low_quality_shell))
     if direct.status_code == 304 or (
         direct.body is not None
         and direct_fingerprint is None
         and not low_quality_shell
     ):
-        return direct
+        return receipt(direct)
 
     fallback = _fetch_alternate_routes(
         config,
         site_url=url,
         headers=headers,
         source=source,
+        attempts=route_attempts,
+        rate_limited_hosts={_route_host(request_url), _route_host(direct.final_url)}
+        if direct.status_code == 429 else None,
     )
     if fallback is not None:
-        return fallback
+        return receipt(fallback)
     if direct_fingerprint is not None and direct.body is not None:
-        return _sanitized_access_failure(direct, direct_fingerprint)
-    return direct
+        return receipt(_sanitized_access_failure(direct, direct_fingerprint))
+    return receipt(direct)
 
 
 def main() -> None:

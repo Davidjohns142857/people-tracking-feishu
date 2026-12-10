@@ -9,13 +9,17 @@
 
 配置、数据库、报告、备份和 secret 引用目录使用 0700；文件使用 0600。安装器不得打开飞书凭证文件，不得执行全局 editable pip 安装。
 
-任务名统一以 `people-tracking-feishu-` 开头。唯一受支持的无人值守方式是 OpenClaw 隔离宿主
+OpenClaw 任务名统一以 `people-tracking-feishu-` 开头，使用隔离宿主
 Agent automation：每 15 分钟通过 `--session isolated --message ... --no-deliver` 启动一个调用
 `$people-tracking` 的 Agent 回合。它先完整读取名单并增量对账，再扫描已到期来源，并持续消费
 source/master/review/delivery action；不能把 bridge 排队当作同步完成。发现同名 OpenClaw
 automation 时停止，不覆盖。`claude_lark_cli` 仅支持交互执行并要求 bootstrap 显式
 `--skip-schedule`；不得安装 launchd/systemd 裸 tick，因为它无法消费 bridge 或使用宿主 token
 完成最终审核。
+
+Grokbot 保留外部任务，只绑定正确的 launcher、执行身份和可核实的定时回执。开发明细留在本地，
+故障经过白名单压缩进入私有运维仓，重要故障使用单独的飞书目标。见
+[Grokbot 部署和验收](grokbot-deployment.md)。
 
 每周的`execution_agent_career_search`同样在该宿主Agent回合内处理：读`payload_file`，
 使用已有公开搜索/网页工具，严格回填`career-search-apply --input FILE`，再恢复tick。

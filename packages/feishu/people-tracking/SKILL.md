@@ -1,11 +1,13 @@
 ---
 name: people-tracking
-description: Configure, incrementally maintain, monitor, review, and report a portable Feishu/Lark people-tracking database for OpenClaw or Claude agents. Use when a user asks to track a changing roster in an existing Base, discover founder or career moves for active people, map people to Homepage, Google Scholar, GitHub, or LinkedIn, diagnose parser failures, adjudicate material profile changes with the executing agent, or publish separate user and developer reports.
+description: Maintain and report a portable Feishu/Lark people-tracking database for OpenClaw, Grokbot or Claude. Use for tracking an existing Base roster, discovering founder or career moves, reviewing material profile changes, validating the controlled homepage, or diagnosing source and delivery failures.
 ---
 
 # Feishu 人员跟踪
 
-使用包内确定性 CLI 管理配置、状态、网页检测和投递幂等。使用官方 OpenClaw 飞书插件或 `lark-cli` 完成飞书 I/O；不得自行拼接 Open API、SQL 或 shell。
+使用包内确定性 CLI 管理配置、状态、网页检测和投递幂等。按宿主使用已授权的飞书工具桥或
+`lark-cli` 完成飞书 I/O。Grokbot 安装、定时任务处理、控制主页和故障回执见
+[Grokbot 部署和验收](references/grokbot-deployment.md)。
 
 ## 入口与硬边界
 
@@ -18,7 +20,7 @@ description: Configure, incrementally maintain, monitor, review, and report a po
 7. 当前会话消息必须走 Agent 的飞书工具桥；固定 `chat_id`/`open_id` 才允许 CLI 直发。把实际 `doc_url` 和 `message_id` 回填给 CLI，保证重试不重复投递。
 8. 不调用 DeepSeek 或其他另配模型 API。变化裁定使用当前执行本 Skill 的 Agent 自身 token；
    OpenClaw 无人值守必须启动隔离宿主 Agent 回合来处理紧凑、可校验的审核请求。
-9. 持续自动运行仅支持 OpenClaw automation。`claude_lark_cli` 只能交互执行，bootstrap 必须
+9. OpenClaw 通过隔离 automation 运行，Grokbot 由已有定时任务调用同一动作链。`claude_lark_cli` 只能交互执行，bootstrap 必须
    显式传 `--skip-schedule`；不得安装 launchd/systemd 裸 tick 或声称它能完成 Agent 审核。
 
 ## 已有系统升级

@@ -169,6 +169,59 @@ def test_http_200_spa_shell_uses_registered_alternate(monkeypatch) -> None:
     assert calls == [profile_url, alternate_url]
     assert observation.body == full_page
     assert observation.retrieval_mode == "alternate_public_url"
+    assert observation.route_attempts == [
+        {"route": "direct", "http_status": 200, "outcome": "unusable_content"},
+        {"route": "registered_auto", "http_status": 200, "outcome": "read"},
+    ]
+
+
+def test_rate_limit_skips_same_origin_before_independent_registered_fallback(monkeypatch) -> None:
+    profile_url = "https://profiles.example/alice"
+    same_host = "https://profiles.example/backup/alice"
+    other_host = "https://archive.example/alice"
+    full_page = b"<html><title>Alice Zhang</title><body><h1>Alice Zhang</h1><p>Research scientist studying reliable machine learning.</p></body></html>"
+    calls = []
+
+    def fetch(url, *, headers, timeout=30):
+        calls.append(url)
+        if url == profile_url:
+            return FetchObservation(body=None, status_code=429, final_url=url, error="HTTP 429; retry_after=900")
+        assert url == other_host
+        return FetchObservation(body=full_page, final_url=url)
+
+    monkeypatch.setattr(light_cli, "_http_fetch", fetch)
+    observation = light_cli._fetch({
+        "kind": "homepage", "url": profile_url, "canonical_name": "Alice Zhang",
+        "retrieval_config": {"alternate_urls": [same_host, other_host]},
+    })
+    assert calls == [profile_url, other_host]
+    assert observation.body == full_page
+    assert [item["outcome"] for item in observation.route_attempts] == [
+        "rate_limited", "same_host_rate_limited", "read",
+    ]
+
+
+def test_registered_mirror_validator_cannot_confirm_original_body(monkeypatch) -> None:
+    profile_url = "https://profiles.example/alice"
+    alternate_url = "https://archive.example/alice"
+    full_page = b"<html><title>Alice Zhang</title><body><h1>Alice Zhang</h1><p>Research scientist studying reliable machine learning.</p></body></html>"
+
+    def fetch(url, *, headers, timeout=30):
+        assert "If-None-Match" not in headers
+        assert "If-Modified-Since" not in headers
+        if url == profile_url:
+            return FetchObservation(body=None, status_code=304, final_url=url)
+        assert url == alternate_url
+        return FetchObservation(body=full_page, final_url=url)
+
+    monkeypatch.setattr(light_cli, "_http_fetch", fetch)
+    observation = light_cli._fetch({
+        "kind": "homepage", "url": profile_url, "canonical_name": "Alice Zhang",
+        "etag": '"mirror-only"', "last_modified": "Sat, 28 Nov 2026 00:00:00 GMT",
+        "retrieval_config": {"alternate_urls": [alternate_url]},
+    })
+    assert observation.body == full_page
+    assert [item["outcome"] for item in observation.route_attempts] == ["unbound_not_modified", "read"]
 
 
 def test_success_body_over_limit_is_rejected_without_truncated_baseline(monkeypatch) -> None:

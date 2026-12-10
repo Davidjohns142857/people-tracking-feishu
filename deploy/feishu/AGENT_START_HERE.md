@@ -1,6 +1,8 @@
 # People Tracking Feishu @@VERSION@@
 
-本包给已经运行在飞书上的 OpenClaw/Claude Agent 增加人员主页持续跟踪，不替换 Agent 或飞书配置。
+本包给已经运行在飞书上的 OpenClaw、Grokbot 或 Claude Agent 增加人员主页持续跟踪。Grokbot 已有
+系统升级走 [Grokbot 部署和验收](packages/feishu/people-tracking/references/grokbot-deployment.md)，
+与下面通用入口共用外部校验和包内 manifest。
 
 严格顺序：
 

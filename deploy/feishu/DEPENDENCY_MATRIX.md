@@ -10,7 +10,8 @@
 | lark-cli | `1.0.82` | 只检查；版本漂移阻止 apply |
 | npm integrity | `sha512-7jqwniqCtiunLPi2vypDu0aHSaPNeG93kRO9UZ9kywU/XSVSy/PH1L1GJfav1Goi95v3D8TjV5R+ttWnMEvjYQ==` | 写入 manifest 供外部核验 |
 | 官方 Skills | `lark-shared`、`lark-doc`、`lark-base`、`lark-im` | Claude 模式只检查 |
-| OpenClaw | 官方飞书插件与 automations CLI | 唯一无人值守模式；注册 `--session isolated --message ... --no-deliver` 宿主 Agent automation |
+| OpenClaw | 官方飞书插件与 automations CLI | 注册 `--session isolated --message ... --no-deliver` 宿主 Agent automation |
+| Grokbot | 现有定时宿主、持久目录、飞书原生桥与 Agent 工具 | 显式安装模式和原任务的执行指引，外部任务经真实回执验收 |
 
 无人值守需要能消费飞书 bridge 并用自身 token 裁决的宿主 Agent 回合。裸 launchd/systemd 进程
 不具备这两项能力，因此不受支持；`claude_lark_cli` bootstrap 必须显式传 `--skip-schedule`。

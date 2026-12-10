@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import re
+from collections import Counter
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -182,14 +183,18 @@ def _fetch_with_policy(
 
     retries = 0
     waited = 0.0
+    route_attempts = []
     maximum_retries = min(1, max(0, int(homepage_retries)))
     while True:
         observation = _fetch(source)
+        route_attempts.extend(getattr(observation, "route_attempts", []))
         if (
             source.get("kind") != "homepage"
             or not _homepage_retryable(observation)
             or retries >= maximum_retries
         ):
+            if route_attempts:
+                observation.route_attempts = route_attempts
             return observation, retries, waited
         delay = _homepage_retry_delay(
             source,
@@ -776,6 +781,7 @@ def scan_due(
     homepage_attempted = 0
     homepage_retries = 0
     homepage_retry_wait_seconds = 0.0
+    homepage_route_attempts: Counter[tuple[str, str]] = Counter()
     scholar_stopped = False
     try:
         for source in sources:
@@ -808,7 +814,10 @@ def scan_due(
                 )
                 homepage_retries += retries
                 homepage_retry_wait_seconds += waited
-                observation = recovery.recover(source, observation, _fetch)
+                recovered = recovery.recover(source, observation, _fetch)
+                if recovered is not observation and getattr(observation, "route_attempts", []):
+                    recovered.route_attempts = observation.route_attempts + getattr(recovered, "route_attempts", [])
+                observation = recovered
             except Exception as exc:
                 if debug_attempted_at:
                     record_fetch(state, source, debug_attempted_at, None, run_id=tracker_run)
@@ -826,6 +835,8 @@ def scan_due(
                 timing["fetch_seconds"] = timing.get("fetch_seconds", 0.0) + (
                     perf_counter() - fetch_started
                 )
+            for attempt in getattr(observation, "route_attempts", []):
+                homepage_route_attempts[attempt["route"], attempt["outcome"]] += 1
             if debug_attempted_at:
                 debug_receipt_id = record_fetch(state, source, debug_attempted_at, observation, run_id=tracker_run)
             if source.get("kind") == "scholar":
@@ -973,6 +984,10 @@ def scan_due(
             "homepage_backoff_seconds": retry_backoff,
             "homepage_retries": homepage_retries,
             "homepage_retry_wait_seconds": round(homepage_retry_wait_seconds, 6),
+            "homepage_route_attempts": [
+                {"route": route, "outcome": outcome, "count": count}
+                for (route, outcome), count in sorted(homepage_route_attempts.items())
+            ],
             "validation": validation,
             "decisions": _counts(item["decision"] for item in outcomes),
             "health": _counts(item["health_status"] for item in outcomes),

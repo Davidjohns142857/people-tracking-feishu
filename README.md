@@ -1,12 +1,17 @@
 # People Tracking Feishu
 
 一个可版本化、可离线校验完整性的飞书/Lark 人员公开主页跟踪 Skill。它面向已经运行在飞书中的
-OpenClaw 或 Claude Agent，以 SQLite 保存确认基线、候选变化、来源健康和投递幂等状态。
+OpenClaw、Grokbot 或 Claude Agent，以 SQLite 保存确认基线、候选变化、来源健康和投递幂等状态。
 
 仓库只包含脱敏源码、测试、Skill、安装器和构建工具，不包含真实人员名单、网页快照、运行
 数据库、报告、Cookie 或凭证。GitHub Release 中的 ZIP 是飞书 Agent 的固定升级入口。
 
 ## v0.11：创业与任职动态发现
+
+`0.11.0-portable.6` 支持由既有 Grokbot 任务执行整轮跟踪动作。升级入口保留现有配置和账本，
+按实际运行回执验收控制主页。职业搜索和页面读取记录实际使用的路径，故障优先写入私有
+GitHub 运维仓，重要问题通知私有飞书目标。见
+[Grokbot 部署和验收](packages/feishu/people-tracking/references/grokbot-deployment.md)。
 
 `0.11.0-portable.5` 在周报冻结前补查职业检索的尾段，区分搜索目标截止、实际覆盖截止和
 等待人员。开发者回执按来源类型区分未扫描、失败、首建基线与可比较记录。事实有可靠证据
@@ -59,9 +64,10 @@ Top10 重要非论文变化；论文按人物紧凑单列、注明有证据的�
   `Retry-After` 后仅做 canary。
 - charset 严格解码、U+FFFD/年份/arXiv 交叉验证和 parser anomaly 隔离保护可靠 baseline。
 
-持续自动运行只支持 OpenClaw 的隔离宿主 Agent automation。它每 15 分钟启动一个新的 Agent
+OpenClaw 的隔离宿主 Agent automation 每 15 分钟启动一个新的 Agent
 回合，由该 Agent 调用 `$people-tracking`、消费全部 source/master/review/delivery bridge，并使用自身
 token 完成审核；automation 本身使用 `--no-deliver`，只有 Skill 已批准的投递动作可以发消息。
+Grokbot 沿用已存在的外部定时任务，由该任务唤起执行 Agent 并续跑同一动作链。
 `claude_lark_cli` 仅支持交互运行：bootstrap 必须显式传 `--skip-schedule`，不会安装
 launchd/systemd，也不会把缺少 Agent 裁决能力的裸 `schedule-tick` 宣称为可用后台任务。
 
@@ -94,7 +100,7 @@ launchd/systemd，也不会把缺少 Agent 裁决能力的裸 `schedule-tick` �
 缺少 `.sha256` 时停止，不得解压、导入或执行包内任何 Python：
 
 ```bash
-release_version="0.11.0-portable.5"
+release_version="0.11.0-portable.6"
 archive="people-tracking-feishu-${release_version}.zip"
 checksum_file="${archive}.sha256"
 
@@ -108,7 +114,7 @@ shasum -a 256 -c "${checksum_file}"
 只有 checksum 返回成功后，才解压并执行包内校验器：
 
 ```bash
-release_version="0.11.0-portable.5"
+release_version="0.11.0-portable.6"
 archive="people-tracking-feishu-${release_version}.zip"
 unzip "${archive}"
 cd "people-tracking-feishu-${release_version}"

@@ -2,6 +2,15 @@
   "schema_version": "people-tracking-feishu-handoff-v1",
   "release": "@@VERSION@@",
   "first_read": "AGENT_START_HERE.md",
+  "grokbot": {
+    "reference": "packages/feishu/people-tracking/references/grokbot-deployment.md",
+    "deploy": ["python3", "-B", "grokbot_deploy.py"],
+    "control_acceptance": ["people-tracking-feishu", "grokbot-acceptance", "--json"],
+    "delivery_acceptance": ["people-tracking-feishu", "grokbot-delivery-check", "--json"],
+    "operations": ["people-tracking-feishu", "operations", "actions", "--json"],
+    "operations_repository": "Davidjohns142857/people-tracking-ops",
+    "preserve_existing_routine": true
+  },
   "artifact_trust_policy": {
     "required_sibling_assets": [
       "people-tracking-feishu-@@VERSION@@.zip",

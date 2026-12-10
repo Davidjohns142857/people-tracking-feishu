@@ -899,6 +899,7 @@ class FetchObservation:
         "search_index",
         "search_index_discovery_cache",
     ] = "direct"
+    route_attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -3982,6 +3983,8 @@ class LightTracker:
         )
 
         observation_id = f"obs_{_sha(f'{run_id}|{source_id}|{observation.observed_at}', 20)}"
+        if observation.route_attempts:
+            quality_payload["route_attempts"] = observation.route_attempts
         delta = {
             "additions": decision.additions,
             "removals": decision.removals,
