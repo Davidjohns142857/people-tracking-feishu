@@ -119,6 +119,7 @@ def stage_release(staging: Path) -> None:
         "install_bundle.py",
         "offline_self_test.py",
         "local_preflight.py",
+        "grokbot_deploy.py",
         "AGENT_START_HERE.md",
         "INSTALL_PROMPT.md",
         "INSTALLATION_REPORT.md",

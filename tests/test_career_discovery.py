@@ -62,6 +62,78 @@ def response(request, *, status="no_result", findings=None):
     }
 
 
+def test_grokbot_uses_independent_fallbacks_and_keeps_provenance(state):
+    key = person(state)["person_key"]
+    request = prepare_weekly_career_search(state, at=NOW, require_provider_receipts=True)["request"]
+    fact = finding()
+    payload = response(request, status="searched", findings=[fact])
+    result, = payload["results"]
+    result["provider_receipt"] = {
+        "search_attempts": [
+            {"provider": "primary.search", "status": "rate_limited"},
+            {"provider": "alternate.search", "status": "searched"},
+        ],
+        "read_attempts": [
+            {"provider": "primary.reader", "status": "html_shell", "source_url": fact["source_url"]},
+            {"provider": "alternate.reader", "status": "read", "source_url": fact["source_url"]},
+        ],
+    }
+    applied = apply_weekly_career_search(state, payload, at=NOW)
+    assert applied["pending_review"] == 1
+    assert applied["coverage_through"] == request["search_until"]
+    saved = state.db.execute(
+        "SELECT result_json FROM career_search_people WHERE person_key=?", (key,),
+    ).fetchone()
+    assert json.loads(saved[0])["provider_receipt"] == result["provider_receipt"]
+
+
+def test_grokbot_partial_original_reads_do_not_overstate_coverage(state):
+    person(state)
+    request = prepare_weekly_career_search(state, at=NOW, require_provider_receipts=True)["request"]
+    fact = finding()
+    payload = response(request, status="search_partial", findings=[fact])
+    result, = payload["results"]
+    result["provider_receipt"] = {
+        "search_attempts": [{"provider": "host.search", "status": "searched"}],
+        "read_attempts": [
+            {"provider": "host.reader", "status": "read", "source_url": fact["source_url"]},
+            {"provider": "host.reader", "status": "authwall", "source_url": "https://publisher.example/appointment"},
+        ],
+    }
+    applied = apply_weekly_career_search(state, payload, at=NOW)
+    assert applied["pending_review"] == applied["search_partial"] == 1
+    assert applied["completed_count"] == 0
+    assert applied["coverage_through"] is None
+    assert applied["next_retry_at"] == (NOW + timedelta(hours=6)).isoformat()
+
+
+def test_grokbot_resume_old_request_and_reject_search_success_without_read(state):
+    person(state)
+    before = prepare_weekly_career_search(state, at=NOW)["request"]
+    after = prepare_weekly_career_search(state, at=NOW, require_provider_receipts=True)["request"]
+    assert "provider_contract" not in before
+    assert after["provider_contract"]["result_field"] == "provider_receipt"
+    assert after["request_id"] == before["request_id"]
+    assert after["evidence_hash"] == before["evidence_hash"]
+    fact = finding()
+    payload = response(after, status="searched", findings=[fact])
+    result, = payload["results"]
+    result["provider_receipt"] = {
+        "search_attempts": [{"provider": "host.search", "status": "searched"}],
+        "read_attempts": [
+            {"provider": "host.reader", "status": "authwall", "source_url": fact["source_url"]},
+        ],
+    }
+    with pytest.raises(ValueError, match="successful original-source read"):
+        apply_weekly_career_search(state, payload, at=NOW, require_provider_receipts=True)
+    result.update(status="no_result", findings=[])
+    with pytest.raises(ValueError, match="no unresolved source reads"):
+        apply_weekly_career_search(state, payload, at=NOW, require_provider_receipts=True)
+    result["status"] = "search_unavailable"
+    applied = apply_weekly_career_search(state, payload, at=NOW, require_provider_receipts=True)
+    assert applied["search_unavailable"] == 1 and applied["coverage_through"] is None
+
+
 def test_eligibility_uses_grounded_activity_not_check_times_or_unanchored_profiles(state):
     eligible = person(state)
     no_activity = person(state, "Bob", None)

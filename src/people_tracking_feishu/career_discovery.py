@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
+from .host_providers import public_provider_contract, validate_provider_receipt
 from .reporting import _plain_evidence_text, _review_request_payload, classify_delta_item
 
 
@@ -47,6 +48,19 @@ INSTRUCTIONS = (
     "event are ONE finding, using the strongest source and same_as_event_id where applicable. "
     "Return the exact schema/window/request/evidence hash and all requested people. This is search "
     "evidence collection only; the normal execution-Agent fact review remains mandatory."
+)
+PROVIDER_INSTRUCTIONS = (
+    " Use the provider_contract in this request. Attempt an actually available authorized public search "
+    "provider first. If it fails, try a different available authorized provider within the same "
+    "person, query, and time budget. For each plausible finding open the actual public source. If "
+    "the first reader fails, try a different authorized reader of the same original URL or a "
+    "separately attributable eligible original source. Respect access limits and Retry-After; do "
+    "not retry a limited provider, authenticate a private page, or treat snippets, shells, or "
+    "verification pages as read. Record only actual tool attempts, aggregating per provider and "
+    "source URL. Each finding needs a successful read of its exact source_url. If original reading "
+    "remains unresolved, report search_partial for verified findings or search_unavailable without "
+    "findings. Report no_result only after a search completes with no unresolved relevant reads. "
+    "An unconfigured provider need not be attempted. Keep tool receipts separate from facts."
 )
 
 
@@ -353,6 +367,7 @@ def prepare_weekly_career_search(
     state, *, at: datetime | str | None = None, window_key: str | None = None,
     timezone_name: str = DEFAULT_TIMEZONE, batch_size: int = 20,
     finalize_through: datetime | str | None = None,
+    require_provider_receipts: bool = False,
 ) -> dict[str, Any]:
     now = _time(at)
     final_cutoff = _time(finalize_through) if finalize_through is not None else None
@@ -418,11 +433,19 @@ def prepare_weekly_career_search(
                 end = status["search_target_until"]
                 since = jobs[0]["searched_through"] or (_time(status["window_end"]) - timedelta(days=14)).isoformat()
                 data = {"schema_version": SCHEMA, "window_key": window_key, "window_end": end, "lookback_start": status["lookback_start"], "search_since": since, "search_until": end, "people": [_load(row["evidence_json"]) for row in jobs], "attempts": {row["person_key"]: row["attempts"] for row in jobs}}
+                if require_provider_receipts:
+                    data["provider_contract"] = public_provider_contract()
                 evidence_hash = _hash(data)
                 request = {**data, "evidence_hash": evidence_hash, "request_id": "csr_" + evidence_hash}
                 state.db.execute("INSERT INTO career_search_batches(request_id,window_key,evidence_hash,request_json,created_at,updated_at) VALUES(?,?,?,?,?,?)", (request["request_id"], window_key, evidence_hash, _json(request), now.isoformat(), now.isoformat()))
                 state.db.executemany("UPDATE career_search_people SET status='inflight',updated_at=? WHERE window_key=? AND person_key=?", [(now.isoformat(), window_key, row["person_key"]) for row in jobs])
-        return {**status, "request": request, "instructions": INSTRUCTIONS, "status": "awaiting_execution_agent_career_search" if request else "completed" if status["pending_count"] == 0 else "waiting_for_retry"}
+        instructions = INSTRUCTIONS
+        if request is not None and (require_provider_receipts or "provider_contract" in request):
+            # An inflight request from an older runtime keeps its exact request ID
+            # and hash. The adapter can still require and validate new receipts.
+            request = {**request, "provider_contract": request.get("provider_contract") or public_provider_contract()}
+            instructions += PROVIDER_INSTRUCTIONS
+        return {**status, "request": request, "instructions": instructions, "status": "awaiting_execution_agent_career_search" if request else "completed" if status["pending_count"] == 0 else "waiting_for_retry"}
 
 
 def _validate_finding(finding: Any, now: datetime) -> dict[str, Any]:
@@ -505,6 +528,7 @@ def _enqueue(state, person: dict[str, Any], finding: dict[str, Any], window_key:
 def apply_weekly_career_search(
     state, payload: dict[str, Any], *, at: datetime | str | None = None,
     timezone_name: str = DEFAULT_TIMEZONE,
+    require_provider_receipts: bool = False,
 ) -> dict[str, Any]:
     now = _time(at)
     expected_fields = {"schema_version", "window_key", "request_id", "evidence_hash", "decided_by", "results"}
@@ -526,6 +550,7 @@ def apply_weekly_career_search(
         evidence = {k: v for k, v in request.items() if k not in {"evidence_hash", "request_id"}}
         if _hash(evidence) != batch["evidence_hash"]:
             raise ValueError("stored career search evidence hash is invalid")
+        require_provider_receipts = require_provider_receipts or "provider_contract" in request
         window = state.db.execute("SELECT * FROM career_search_windows WHERE window_key=?", (batch["window_key"],)).fetchone()
         if not window:
             raise ValueError("unknown career search window")
@@ -540,15 +565,20 @@ def apply_weekly_career_search(
         if not isinstance(results, list) or len(results) != len(people):
             raise ValueError("career search response must cover every requested person exactly once")
         prepared, seen = [], set()
+        result_fields = {"person_key", "status", "queries", "reason", "findings"}
+        allowed_statuses = {"searched", "no_result", "search_unavailable"}
+        if require_provider_receipts:
+            result_fields.add("provider_receipt")
+            allowed_statuses.add("search_partial")
         for result in results:
-            if not isinstance(result, dict) or set(result) != {"person_key", "status", "queries", "reason", "findings"}:
+            if not isinstance(result, dict) or set(result) != result_fields:
                 raise ValueError("career search person result fields mismatch")
             person_key = result["person_key"]
             if person_key not in people or person_key in seen:
                 raise ValueError("unknown or duplicate career search person")
             seen.add(person_key)
             status = result["status"]
-            if status not in {"searched", "no_result", "search_unavailable"}:
+            if status not in allowed_statuses:
                 raise ValueError("invalid career search result status")
             _text(result["reason"], "person result reason", 1000)
             queries = result["queries"]
@@ -557,20 +587,26 @@ def apply_weekly_career_search(
             for query in queries:
                 _text(query, "query", 300)
             findings = result["findings"]
-            if not isinstance(findings, list) or len(findings) > 5 or (status == "searched") != bool(findings):
-                raise ValueError("searched requires 1..5 findings; no_result/unavailable require none")
+            if not isinstance(findings, list) or len(findings) > 5 or (status in {"searched", "search_partial"}) != bool(findings):
+                raise ValueError("searched and partial search require 1..5 findings; no_result/unavailable require none")
             normalized = [_validate_finding(finding, local_now) for finding in findings]
+            if require_provider_receipts:
+                result = {**result, "provider_receipt": validate_provider_receipt(
+                    result["provider_receipt"], status=status, findings=normalized, normalize_url=_url,
+                )}
             source_order = {"personal_homepage": 0, "company_official": 0, "institution_official": 0, "official_filing": 0, "author_social": 1, "reputable_media": 2}
             precision_order = {"day": 0, "month": 1, "year": 2, "unknown": 3}
             normalized.sort(key=lambda finding: (source_order[finding["source_type"]], precision_order[finding["date_precision"]], -finding["confidence"], finding["source_url"], finding["summary"]))
             prepared.append((result, normalized))
         totals = {"completed_people": 0, "no_result": 0, "search_unavailable": 0, "findings": 0, "pending_review": 0, "duplicates": 0, "skipped_inactive": 0, "event_ids": []}
+        if require_provider_receipts:
+            totals["search_partial"] = 0
         for result, findings in prepared:
             person_key = result["person_key"]
             job = state.db.execute("SELECT status,searched_through FROM career_search_people WHERE window_key=? AND person_key=?", (batch["window_key"], person_key)).fetchone()
             if not job or job["status"] != "inflight":
                 raise ValueError("career search person job no longer belongs to this batch")
-            unavailable = result["status"] == "search_unavailable"
+            unavailable = result["status"] in {"search_unavailable", "search_partial"}
             active = state.db.execute("SELECT 1 FROM sources WHERE person_key=? AND tracking_enabled=1 LIMIT 1", (person_key,)).fetchone()
             known = _known_facts(state.db, person_key)
             for finding in findings if active else []:
@@ -598,7 +634,7 @@ def apply_weekly_career_search(
             elif unavailable:
                 status = "pending"
                 next_retry = (now + timedelta(seconds=RETRY_SECONDS)).isoformat()
-                totals["search_unavailable"] += 1
+                totals[result["status"]] += 1
             else:
                 searched_through = searched_until.isoformat()
                 status = "completed" if searched_until >= target else "pending"

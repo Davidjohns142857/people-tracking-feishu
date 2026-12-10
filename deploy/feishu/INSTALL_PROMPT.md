@@ -1,5 +1,7 @@
 请把我附带的 `people-tracking-feishu` 压缩包装到当前飞书 Claude/OpenClaw Agent。已有启用配置时，用原地升级流程继续运行，继承所有现有设置与历史记录。
 
+在 Grokbot 上使用 [Grokbot 部署和验收](packages/feishu/people-tracking/references/grokbot-deployment.md)。
+
 先不要解压。确认附件中同时存在同一 release、同一 basename 的 ZIP 和 `ZIP.sha256`；缺少任一文件就停止。进入只含这两个下载资产的临时目录，Linux 用 `sha256sum -c '<ZIP文件名>.sha256'`，macOS 用 `shasum -a 256 -c '<ZIP文件名>.sha256'`。checksum 未明确返回成功时，禁止解压、导入或执行包内任何 Python。不要用包内脚本替代这一步外部 checksum 校验。
 
 checksum 成功后才解压，进入唯一的 `people-tracking-feishu-<version>` 目录。确认 Python 3.12 或 3.11，
@@ -31,7 +33,7 @@ source-routes apply、全量重新入库、强制复扫或新登录。临时来�
 
 收到我的回答后，把它规范化为 `people-tracking-config-v1`，运行只读 `source-probe`。OpenClaw 模式若返回 `agent_tool_bridge` action，立即使用当前已有的官方飞书工具读取相应 Base、文档或 Wiki，把真实 schema、record_id、分页完整性、记录数和读取结果回填；不要让我手工搬运数据。然后向我发送一条启用预览，明确列出来源数、读取到的人数、字段映射、缺主页人数、总库模式、两类输出目标、调度和搜索 API 预算，并只询问我是否回复“确认启用”。
 
-收到精确回复“确认启用”后，先确认 runtime。OpenClaw 是唯一支持无人值守持续运行的模式，运行：
+收到精确回复“确认启用”后，先确认 runtime。OpenClaw 模式运行：
 
 `people-tracking-feishu bootstrap --confirmation '确认启用' --json`
 

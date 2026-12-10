@@ -36,6 +36,7 @@ VERSION = _release_version()
 PINNED_LARK_CLI = "1.0.82"
 REQUIRED_LARK_SKILLS = ("lark-shared", "lark-doc", "lark-base", "lark-im")
 SKIP_COPY = {"__pycache__", ".DS_Store"}
+RUNTIME_MODES = ("openclaw", "claude_lark_cli", "grokbot")
 
 
 class InstallFailure(RuntimeError):
@@ -165,6 +166,23 @@ def dependency_report(
     args: argparse.Namespace, home: Path, *, configured_mode: str | None = None
 ) -> dict[str, Any]:
     python = choose_python(args.python)
+    adopting_grokbot = getattr(args, "grokbot_runtime_migration", False)
+    if adopting_grokbot and (args.runtime_mode != "grokbot" or not getattr(args, "upgrade", False)):
+        raise RuntimeError("--grokbot-runtime-migration requires --upgrade and --runtime-mode grokbot")
+    if configured_mode and args.runtime_mode not in {"auto", configured_mode} and not adopting_grokbot:
+        raise RuntimeError("requested runtime differs from the existing configuration")
+    runtime_mode = args.runtime_mode if adopting_grokbot else configured_mode or args.runtime_mode
+    if runtime_mode == "grokbot":
+        return {
+            "ok": python["ok"],
+            "runtime_mode": runtime_mode,
+            "python": python,
+            "external_host": {"adapter": "grokbot", "status": "unverified"},
+            "missing": [] if python["ok"] else ["Python 3.11 or 3.12"],
+            "official_remediation": [],
+            "network_install_performed": False,
+            "secret_values_read": False,
+        }
     node_executable = shutil.which("node")
     node_code, node_output = _version(node_executable, ["--version"]) if node_executable else (127, "missing")
     node_version = _semver(node_output)
@@ -174,9 +192,6 @@ def dependency_report(
     lark_version = _semver(lark_output)
     lark_ok = lark_code == 0 and lark_version == (1, 0, 82)
     openclaw = detect_openclaw_plugin()
-    if configured_mode and args.runtime_mode not in {"auto", configured_mode}:
-        raise RuntimeError("requested runtime differs from the existing configuration")
-    runtime_mode = configured_mode or args.runtime_mode
     if runtime_mode == "auto":
         runtime_mode = "openclaw" if openclaw.get("official_feishu_plugin") else "claude_lark_cli"
     skills = find_lark_skills(home)
@@ -306,7 +321,7 @@ def existing_setup(home: Path, *, require_upgrade: bool = False) -> dict[str, An
         if config_state not in {"enabled", "validated", "draft"}:
             raise ValueError
         mode = (payload.get("runtime") or {}).get("mode")
-        if mode not in {None, "auto", "openclaw", "claude_lark_cli"}:
+        if mode not in {None, "auto", *RUNTIME_MODES}:
             raise ValueError
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise RuntimeError("existing configuration is invalid; keep it and verify the configured runtime roots") from exc
@@ -318,13 +333,13 @@ def existing_setup(home: Path, *, require_upgrade: bool = False) -> dict[str, An
         previous = home / ".config/people-tracking-feishu/install-state.json"
         if previous.is_file() and not previous.is_symlink():
             saved_mode = json.loads(previous.read_text(encoding="utf-8")).get("runtime_mode")
-            if saved_mode in {"openclaw", "claude_lark_cli"}:
+            if saved_mode in RUNTIME_MODES:
                 mode = saved_mode
     return {
         "phase": "upgrade" if config_state == "enabled" else "configured_inactive",
         "config": str(config_path), "database": str(database),
         "config_sha256": hashlib.sha256(raw).hexdigest(),
-        "configured_mode": mode if mode in {"openclaw", "claude_lark_cli"} else None,
+        "configured_mode": mode if mode in RUNTIME_MODES else None,
     }
 
 
@@ -336,7 +351,16 @@ def plan(args: argparse.Namespace, root: Path, home: Path) -> dict[str, Any]:
     state = home / ".local" / "state" / "people-tracking-feishu"
     release = share / "releases" / VERSION
     launcher = home / ".local" / "bin" / "people-tracking-feishu"
-    skills = skill_destinations(home)
+    grokbot = dependencies["runtime_mode"] == "grokbot"
+    native_skill_root = getattr(args, "grokbot_skill_root", None)
+    if native_skill_root is not None and not grokbot:
+        raise RuntimeError("--grokbot-skill-root requires the Grokbot runtime")
+    if grokbot:
+        skills = [] if native_skill_root is None else [
+            native_skill_root.expanduser().resolve() / "people-tracking"
+        ]
+    else:
+        skills = skill_destinations(home)
     collisions = {
         "release_exists": release.exists(),
         "launcher_exists": launcher.exists(),
@@ -367,7 +391,7 @@ def plan(args: argparse.Namespace, root: Path, home: Path) -> dict[str, Any]:
         "scheduled_jobs_added_by_installer": [],
         "existing_agent_or_feishu_config_modified": False,
         "rollback_state": str(config / "install-state.json"),
-        "ready_to_apply": dependencies["ok"] and bool(skills),
+        "ready_to_apply": dependencies["ok"] and (grokbot or bool(skills)),
     }
 
 
@@ -639,7 +663,7 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
     runtime_config, runtime_state = runtime_roots(home)
     runtime_binding = (
         f"export PEOPLE_TRACKING_FEISHU_UPGRADE_RUNTIME={shlex.quote(preview['runtime_mode'])}\n"
-        if setup["phase"] == "upgrade" else ""
+        if setup["phase"] == "upgrade" or preview["runtime_mode"] == "grokbot" else ""
     )
     launcher_content = (
         "#!/bin/sh\n"
@@ -714,7 +738,7 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
         next_step = "reload Skill; retain the existing inactive configuration"
     else:
         next_step = "reload Skill, then run people-tracking-feishu onboarding --json"
-    return {
+    result = {
         "installed": True,
         "state": install_state,
         "offline_self_test": self_test,
@@ -730,6 +754,13 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
         "restart_agent_required": True,
         "next": next_step,
     }
+    if preview["runtime_mode"] == "grokbot":
+        result["grokbot"] = {
+            "status": "installed_pending_scheduled_validation",
+            "skill_file": str(release / "packages" / "feishu" / "people-tracking" / "SKILL.md"),
+            "external_task_modified": False,
+        }
+    return result
 
 
 def _path_snapshot(path: Path, *, metadata_only: bool = False) -> dict[str, Any]:
@@ -980,7 +1011,12 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--state-root", type=Path, help="reuse the active runtime's custom state root")
     root.add_argument("--python")
     root.add_argument("--lark-cli")
-    root.add_argument("--runtime-mode", choices=("auto", "openclaw", "claude_lark_cli"), default="auto")
+    root.add_argument("--runtime-mode", choices=("auto", *RUNTIME_MODES), default="auto")
+    root.add_argument("--grokbot-skill-root", type=Path, help="verified native Grokbot Skill parent, if locally supported")
+    root.add_argument(
+        "--grokbot-runtime-migration", action="store_true",
+        help="bind the replacement launcher to Grokbot without rewriting the existing config",
+    )
     return root
 
 
@@ -1005,6 +1041,10 @@ def main() -> int:
                 "plan": preview,
                 "mutated": False,
             }
+            if args.dry_run and preview["runtime_mode"] == "grokbot" and preview["ready_to_apply"]:
+                payload["compatibility"] = check_existing_runtime(
+                    root, preview["existing_setup"], preview["dependencies"]["python"]["selected"]
+                )
             if args.apply:
                 payload["result"] = apply_install(args, root, home, preview)
                 payload["mutated"] = True
