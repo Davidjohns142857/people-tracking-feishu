@@ -89,7 +89,7 @@ def stage_release(staging: Path) -> None:
     (runtime_people_intel / "__init__.py").write_text(
         '"""Minimal portable People Intel tracking runtime."""\n', encoding="utf-8"
     )
-    for name in ("light_tracker.py", "light_cli.py"):
+    for name in ("light_tracker.py", "light_cli.py", "material_signals.py"):
         _copy_file(ROOT / "src" / "people_intel" / name, runtime_people_intel / name)
     _copy_tree(ROOT / "src" / "people_intel", staging / "full-source" / "src" / "people_intel")
     _copy_tree(
@@ -118,6 +118,8 @@ def stage_release(staging: Path) -> None:
         "verify_release.py",
         "install_bundle.py",
         "offline_self_test.py",
+        "local_preflight.py",
+        "grokbot_deploy.py",
         "AGENT_START_HERE.md",
         "INSTALL_PROMPT.md",
         "INSTALLATION_REPORT.md",

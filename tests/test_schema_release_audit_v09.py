@@ -311,7 +311,7 @@ def test_release_docs_require_external_checksum_before_extraction() -> None:
     assert prompt.index("sha256sum -c") < prompt.index("checksum 成功后才解压")
     assert "不能独立认证发布者" in prompt
     assert start.index("sha256sum -c") < start.index("checksum 成功后才解压")
-    assert start.index("checksum 成功后才解压") < start.index("python3 verify_release.py")
+    assert start.index("checksum 成功后才解压") < start.index("verify_release.py")
     assert "不能独立认证发布者" in start
     trust = handoff["artifact_trust_policy"]
     assert trust["checksum_required_before_extraction"] is True

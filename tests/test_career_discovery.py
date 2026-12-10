@@ -62,6 +62,78 @@ def response(request, *, status="no_result", findings=None):
     }
 
 
+def test_grokbot_uses_independent_fallbacks_and_keeps_provenance(state):
+    key = person(state)["person_key"]
+    request = prepare_weekly_career_search(state, at=NOW, require_provider_receipts=True)["request"]
+    fact = finding()
+    payload = response(request, status="searched", findings=[fact])
+    result, = payload["results"]
+    result["provider_receipt"] = {
+        "search_attempts": [
+            {"provider": "primary.search", "status": "rate_limited"},
+            {"provider": "alternate.search", "status": "searched"},
+        ],
+        "read_attempts": [
+            {"provider": "primary.reader", "status": "html_shell", "source_url": fact["source_url"]},
+            {"provider": "alternate.reader", "status": "read", "source_url": fact["source_url"]},
+        ],
+    }
+    applied = apply_weekly_career_search(state, payload, at=NOW)
+    assert applied["pending_review"] == 1
+    assert applied["coverage_through"] == request["search_until"]
+    saved = state.db.execute(
+        "SELECT result_json FROM career_search_people WHERE person_key=?", (key,),
+    ).fetchone()
+    assert json.loads(saved[0])["provider_receipt"] == result["provider_receipt"]
+
+
+def test_grokbot_partial_original_reads_do_not_overstate_coverage(state):
+    person(state)
+    request = prepare_weekly_career_search(state, at=NOW, require_provider_receipts=True)["request"]
+    fact = finding()
+    payload = response(request, status="search_partial", findings=[fact])
+    result, = payload["results"]
+    result["provider_receipt"] = {
+        "search_attempts": [{"provider": "host.search", "status": "searched"}],
+        "read_attempts": [
+            {"provider": "host.reader", "status": "read", "source_url": fact["source_url"]},
+            {"provider": "host.reader", "status": "authwall", "source_url": "https://publisher.example/appointment"},
+        ],
+    }
+    applied = apply_weekly_career_search(state, payload, at=NOW)
+    assert applied["pending_review"] == applied["search_partial"] == 1
+    assert applied["completed_count"] == 0
+    assert applied["coverage_through"] is None
+    assert applied["next_retry_at"] == (NOW + timedelta(hours=6)).isoformat()
+
+
+def test_grokbot_resume_old_request_and_reject_search_success_without_read(state):
+    person(state)
+    before = prepare_weekly_career_search(state, at=NOW)["request"]
+    after = prepare_weekly_career_search(state, at=NOW, require_provider_receipts=True)["request"]
+    assert "provider_contract" not in before
+    assert after["provider_contract"]["result_field"] == "provider_receipt"
+    assert after["request_id"] == before["request_id"]
+    assert after["evidence_hash"] == before["evidence_hash"]
+    fact = finding()
+    payload = response(after, status="searched", findings=[fact])
+    result, = payload["results"]
+    result["provider_receipt"] = {
+        "search_attempts": [{"provider": "host.search", "status": "searched"}],
+        "read_attempts": [
+            {"provider": "host.reader", "status": "authwall", "source_url": fact["source_url"]},
+        ],
+    }
+    with pytest.raises(ValueError, match="successful original-source read"):
+        apply_weekly_career_search(state, payload, at=NOW, require_provider_receipts=True)
+    result.update(status="no_result", findings=[])
+    with pytest.raises(ValueError, match="no unresolved source reads"):
+        apply_weekly_career_search(state, payload, at=NOW, require_provider_receipts=True)
+    result["status"] = "search_unavailable"
+    applied = apply_weekly_career_search(state, payload, at=NOW, require_provider_receipts=True)
+    assert applied["search_unavailable"] == 1 and applied["coverage_through"] is None
+
+
 def test_eligibility_uses_grounded_activity_not_check_times_or_unanchored_profiles(state):
     eligible = person(state)
     no_activity = person(state, "Bob", None)
@@ -113,6 +185,150 @@ def test_exact_frozen_batches_no_result_and_resumption(state):
     complete = prepare(state)
     assert complete["status"] == "completed" and complete["request"] is None
     assert complete["eligible_count"] == complete["completed_count"] == 3
+    assert complete["coverage_through"] == NOW.isoformat()
+    assert complete["final_cutoff_at"] is None
+
+
+def test_final_pass_resumes_original_request_and_covers_weekend_and_late_people(state):
+    weekend = datetime.fromisoformat("2026-12-05T00:15:00+08:00").astimezone(timezone.utc)
+    publication = datetime.fromisoformat("2026-12-07T08:30:00+08:00").astimezone(timezone.utc)
+    key = "2026-12-05"
+    original = person(state)
+    first = prepare(state, at=weekend, window=key)["request"]
+    assert first["search_until"] == weekend.isoformat()
+    late = person(state, "LateAddition", "2026-12-06")
+
+    finalizing = prepare_weekly_career_search(state, at=publication, window_key=key, finalize_through=publication)
+    assert finalizing["request"] == first
+    assert finalizing["eligible_count"] == 2
+    assert finalizing["search_target_until"] == publication.isoformat()
+    assert finalizing["coverage_through"] is None
+    first_response = response(first, status="searched", findings=[finding()])
+    applied = apply_weekly_career_search(state, first_response, at=publication)
+    assert applied["pending_review"] == 1
+    assert applied["pending_count"] == 2
+    assert applied["completed_count"] == 0
+
+    # A newly eligible person gets the initial lookback; others get only the increment.
+    late_pass = prepare(state, at=publication, window=key)["request"]
+    assert [p["person_key"] for p in late_pass["people"]] == [late["person_key"]]
+    assert late_pass["search_since"] == (weekend - timedelta(days=14)).isoformat()
+    assert late_pass["search_until"] == publication.isoformat()
+    applied = apply_weekly_career_search(state, response(late_pass), at=publication)
+    assert applied["coverage_through"] == weekend.isoformat()
+    later = publication + timedelta(minutes=5)
+    tail = prepare_weekly_career_search(state, at=later, window_key=key, finalize_through=later)
+    assert tail["final_cutoff_at"] == publication.isoformat()
+    assert [p["person_key"] for p in tail["request"]["people"]] == [original["person_key"]]
+    assert tail["request"]["search_since"] == weekend.isoformat()
+    assert tail["request"]["search_until"] == publication.isoformat()
+    after_cutoff = finding(organization="Weekend Labs", event_date="2026-12-06")
+    duplicate = finding(source_url="https://news.example/acme", source_type="reputable_media")
+    result = apply_weekly_career_search(
+        state, response(tail["request"], status="searched", findings=[after_cutoff, duplicate]), at=later,
+    )
+    assert result["pending_review"] == result["duplicates"] == 1
+    assert result["coverage_through"] == publication.isoformat()
+    assert result["completed_count"] == 2 and result["pending_count"] == 0
+    assert state.event(result["event_ids"][0])["payload"]["observed_at"] == later.isoformat()
+    assert apply_weekly_career_search(state, first_response, at=later)["idempotent_replay"]
+    complete = prepare_weekly_career_search(state, at=later, window_key=key, finalize_through=later)
+    assert complete["status"] == "completed" and complete["request"] is None
+    assert complete["coverage_through"] == publication.isoformat()
+
+
+def test_final_pass_reuses_coverage_and_retries_unavailable_increment_only(state):
+    active = person(state)
+    expired = person(state, "Retired")
+    first = prepare(state)["request"]
+    apply_weekly_career_search(state, response(first), at=NOW)
+    state.db.execute("UPDATE sources SET tracking_enabled=0 WHERE person_key=?", (expired["person_key"],))
+    state.db.commit()
+    due = NOW + timedelta(days=1)
+    result = prepare_weekly_career_search(state, at=due, window_key=first["window_key"], finalize_through=due)
+    tail = result["request"]
+    assert [p["person_key"] for p in tail["people"]] == [active["person_key"]]
+    assert result["skipped_count"] == 1
+    assert result["coverage_through"] == NOW.isoformat()
+    unavailable = response(tail, status="search_unavailable")
+    unavailable["results"][0]["queries"] = []
+    progress = apply_weekly_career_search(state, unavailable, at=due)
+    assert progress["coverage_through"] == NOW.isoformat()
+    assert progress["completed_count"] == 0 and progress["pending_count"] == 1
+    assert prepare(state, at=due)["status"] == "waiting_for_retry"
+    renewed = prepare(state, at=due + timedelta(hours=6))["request"]
+    assert renewed["request_id"] != tail["request_id"]
+    assert renewed["search_since"] == tail["search_since"] == NOW.isoformat()
+    assert renewed["search_until"] == tail["search_until"] == due.isoformat()
+    assert apply_weekly_career_search(state, response(renewed), at=due + timedelta(hours=6))["coverage_through"] == due.isoformat()
+
+
+def test_upgrade_keeps_applied_and_pending_batches_from_legacy_schema(state):
+    person(state)
+    person(state, "Bob")
+    first = prepare(state, batch_size=1)["request"]
+    first_response = response(first)
+    apply_weekly_career_search(state, first_response, at=NOW)
+    pending = prepare(state, batch_size=1)["request"]
+    # Recreate the previous schema with the batch and person rows a .4 host persisted.
+    state.db.executescript("""
+        ALTER TABLE career_search_windows RENAME TO upgraded_windows;
+        CREATE TABLE career_search_windows(
+            window_key TEXT PRIMARY KEY,cutoff_at TEXT NOT NULL,lookback_start TEXT NOT NULL,
+            eligible_count INTEGER NOT NULL,created_at TEXT NOT NULL);
+        INSERT INTO career_search_windows
+            SELECT window_key,cutoff_at,lookback_start,eligible_count,created_at FROM upgraded_windows;
+        DROP TABLE upgraded_windows;
+        ALTER TABLE career_search_people RENAME TO upgraded_people;
+        CREATE TABLE career_search_people(
+            window_key TEXT NOT NULL,person_key TEXT NOT NULL,evidence_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',attempts INTEGER NOT NULL DEFAULT 0,
+            next_retry_at TEXT,last_reason TEXT,result_json TEXT,updated_at TEXT NOT NULL,
+            PRIMARY KEY(window_key,person_key));
+        INSERT INTO career_search_people
+            SELECT window_key,person_key,evidence_json,status,attempts,next_retry_at,last_reason,
+                   result_json,updated_at FROM upgraded_people;
+        DROP TABLE upgraded_people;
+    """)
+    due = NOW + timedelta(days=2)
+    window = pending["window_key"]
+    finalizing = prepare_weekly_career_search(state, at=due, window_key=window, finalize_through=due)
+    assert finalizing["request"] == pending
+    assert apply_weekly_career_search(state, first_response, at=due)["idempotent_replay"]
+    original = apply_weekly_career_search(state, response(pending), at=due)
+    assert original["coverage_through"] == NOW.isoformat()
+    tail = prepare(state, at=due, window=window)["request"]
+    assert len(tail["people"]) == 2
+    assert tail["search_since"] == NOW.isoformat()
+    assert tail["search_until"] == due.isoformat()
+    complete = apply_weekly_career_search(state, response(tail), at=due)
+    assert complete["coverage_through"] == due.isoformat()
+
+
+@pytest.mark.parametrize("event_date,precision", [("2026-12", "month"), ("2026-12-01", "day")])
+def test_local_calendar_allows_first_hours_of_month(state, event_date, precision):
+    local_midnight = "2026-12-01T00:15:00+08:00"
+    person(state, activity="2026-12-01")
+    request = prepare_weekly_career_search(state, at=local_midnight, timezone_name="Asia/Shanghai")["request"]
+    change = finding(event_date=event_date, date_precision=precision)
+    output = apply_weekly_career_search(
+        state, response(request, status="searched", findings=[change]), at=local_midnight, timezone_name="UTC",
+    )
+    event = state.event(output["event_ids"][0])
+    assert event["payload"]["career_search"]["event_date"] == event_date
+    assert event["payload"]["career_search"]["date_precision"] == precision
+    assert event["occurred_at"] == "2026-11-30T16:15:00+00:00"
+
+
+def test_date_still_future_in_stored_timezone_is_rejected(state):
+    at = "2026-12-01T06:15:00+00:00"
+    person(state)
+    request = prepare_weekly_career_search(state, at=at, timezone_name="America/Los_Angeles")["request"]
+    with pytest.raises(ValueError, match="future career event dates"):
+        apply_weekly_career_search(
+            state, response(request, status="searched", findings=[finding(event_date="2026-12", date_precision="month")]), at=at,
+        )
+    assert state.db.execute("SELECT COUNT(*) FROM event_ledger").fetchone()[0] == 0
 
 
 def test_search_unavailable_backs_off_without_blocking_other_people(state):

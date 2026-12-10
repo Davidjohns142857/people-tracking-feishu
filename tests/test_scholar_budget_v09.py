@@ -319,6 +319,10 @@ def test_half_open_limited_baseline_heartbeat_does_not_close_circuit(
         assert result["outcomes"][0]["decision"] == "unchanged"
         assert result["outcomes"][0]["health_status"] == "healthy"
         assert quality["usable"] is False
+        channel = result["validation"]["coverage_by_kind"]["scholar"]
+        assert channel["healthy_comparable"] == 0
+        assert channel["healthy_without_comparison"] == 1
+        assert channel["status"] == "partial"
         assert quality["limited_baseline_heartbeat"] is True
         assert budget["mode"] == "half_open"
         assert budget["attempted"] == 1

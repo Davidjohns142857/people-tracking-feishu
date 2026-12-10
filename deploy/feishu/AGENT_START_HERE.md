@@ -1,17 +1,20 @@
 # People Tracking Feishu @@VERSION@@
 
-本包给已经运行在飞书上的 OpenClaw/Claude Agent 增加人员主页持续跟踪，不替换 Agent 或飞书配置。
+本包给已经运行在飞书上的 OpenClaw、Grokbot 或 Claude Agent 增加人员主页持续跟踪。Grokbot 已有
+系统升级走 [Grokbot 部署和验收](packages/feishu/people-tracking/references/grokbot-deployment.md)，
+与下面通用入口共用外部校验和包内 manifest。
 
 严格顺序：
 
 1. 在只含下载资产的临时目录确认同时存在同一 release、同一 basename 的 `people-tracking-feishu-@@VERSION@@.zip` 和 `people-tracking-feishu-@@VERSION@@.zip.sha256`；缺少任一文件就停止，不得导入或执行包内 Python。
 2. Linux 运行 `sha256sum -c 'people-tracking-feishu-@@VERSION@@.zip.sha256'`；macOS 运行 `shasum -a 256 -c 'people-tracking-feishu-@@VERSION@@.zip.sha256'`。checksum 未明确成功就停止，也不得用包内脚本替代此外部校验。
 3. checksum 成功后才解压到临时目录并进入唯一的 `people-tracking-feishu-@@VERSION@@` 目录。
-4. 运行 `python3 verify_release.py`，只在 `ok=true` 时继续。
-5. 如用户要求升级正在运行的系统，运行 `python3 install_bundle.py --upgrade --doctor` 与
+4. 选明确的 Python 3.12（也支持 3.11），运行 `python3.12 -B verify_release.py`，只在 `ok=true` 时继续。
+   如果任务要求在本机预验收，按[本机验收与重新部署](packages/feishu/people-tracking/references/local-acceptance.md)执行，范围为隔离运行和模拟宿主，随后报告证据。
+5. 如用户要求升级正在运行的系统，使用同一解释器运行 `python3.12 -B install_bundle.py --upgrade --doctor` 与
    `--upgrade --dry-run`。一般安装可省略 `--upgrade`，安装器会识别本机已有配置。
 6. 检查 `plan.ready_to_apply=true`。遇到实际依赖或权限问题，只报告具体错误，保持原配置与任务。
-7. 当前会话已经授权安装或升级时，直接用同一模式运行 `python3 install_bundle.py --upgrade --apply`
+7. 当前会话已经授权安装或升级时，直接用同一模式运行 `python3.12 -B install_bundle.py --upgrade --apply`
    （首次安装省略 `--upgrade`）。已有配置先在隔离数据库副本验证兼容性。
 8. 重启或重载 Agent Skills。
 9. 若 `result.installation_phase=upgrade`，直接执行 `result.resume_argv`（已绑定原路径的

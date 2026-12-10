@@ -78,6 +78,144 @@ def test_career_candidate_leases_review_before_digest_and_is_projected_once(
         state.close()
 
 
+def test_material_candidate_requests_audit_on_an_ordinary_tick(tmp_path, monkeypatch):
+    state, paths, config = runtime(tmp_path)
+    now = datetime.now(timezone.utc)
+    config["runtime"] = {"mode": "openclaw"}
+    config["schedule"]["scan"] = "weekly"
+    _, source_id = add_person(state)
+    item = {
+        "category": "project",
+        "before": "Lumen (private beta)",
+        "after": "Lumen (public release)",
+    }
+    initial = (now - timedelta(days=8)).isoformat()
+    eligible = now - timedelta(minutes=1)
+    signal = {
+        "signal_id": "lumen-release",
+        "action": "modification",
+        "item": item,
+        "first_observed_at": initial,
+        "observations": 2,
+        "fact": {
+            "family": "release", "status": "released",
+            "subject": "Lumen", "evidence_text": item["after"],
+        },
+    }
+    add_observation(
+        state, source_id=source_id, observed_at=eligible, decision_status="candidate",
+        delta={"modifications": [item], "material_signals": [signal], "routed_material_items": [signal]},
+    )
+    state.db.execute("UPDATE observations SET health_status='healthy'")
+    state.db.commit()
+    state.set_meta("scheduler_last_scan_at", now.isoformat())
+    state.close()
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "_digest_due_now", lambda *args: False)
+    monkeypatch.setattr(cli, "has_due_source_work", lambda *args, **kwargs: False)
+    monkeypatch.setattr(cli, "_queue_scheduled_authoritative_roster_refresh", lambda *args: None)
+
+    result = cli.command_schedule_tick(argparse.Namespace(lark_cli=None), paths)
+    action = next(a for a in result["actions"] if a["operation"] == "execution_agent_review")
+    assert action["kind"] == "material"
+    bundle = json.loads(Path(action["payload_file"]).read_text())
+    request, = bundle["requests"]
+    assert request["evidence"]["observed_at"] == initial
+    assert datetime.fromisoformat(request["evidence"]["material_fact"]["eligible_at"]) == eligible
+
+
+@pytest.mark.parametrize("search_finishes", [True, False])
+def test_weekly_tick_gives_tail_search_a_bounded_chance_before_report_freezes(
+    tmp_path, monkeypatch, search_finishes
+):
+    state, paths, config = runtime(tmp_path)
+    requested_at = datetime.fromisoformat("2026-12-04T16:15:00+00:00")
+    weekly_due_at = datetime.fromisoformat("2026-12-07T00:30:00+00:00")
+    clock = [requested_at]
+
+    class TickClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock[0].astimezone(tz)
+
+    config["runtime"] = {"mode": "openclaw"}
+    config["schedule"].update(timezone="Asia/Shanghai", scan="weekly", weekly_digest="MON 08:30")
+    person_key, source_id = add_person(state)
+    add_observation(
+        state, source_id=source_id, observed_at=requested_at - timedelta(days=1),
+        decision_status="changed",
+        delta={"additions": [{"category": "project", "text": "Public project milestone"}]},
+    )
+    state.set_meta("scheduler_last_scan_at", requested_at.isoformat())
+    state.set_meta("scheduler_digest_weekly", "2026-11-30")
+    state.close()
+    monkeypatch.setattr(cli, "datetime", TickClock)
+    monkeypatch.setattr(cli, "load_config", lambda _: config)
+    monkeypatch.setattr(cli, "has_due_source_work", lambda *args, **kwargs: False)
+    monkeypatch.setattr(cli, "_queue_scheduled_authoritative_roster_refresh", lambda *args: None)
+    monkeypatch.setattr(cli, "export_agent_review_requests", lambda *args, **kwargs: {"requests": []})
+
+    delivered = []
+
+    def deliver(*args, output_kind, **kwargs):
+        delivered.append(output_kind)
+        return {"delivery": {"status": "completed"}}
+
+    monkeypatch.setattr(cli, "deliver_digest", deliver)
+    monkeypatch.setattr(
+        cli, "deliver_developer_digest",
+        lambda *args, **kwargs: {"delivery": {"status": "completed"}},
+    )
+
+    def tick():
+        return cli.command_schedule_tick(argparse.Namespace(lark_cli=None), paths)
+
+    def search_request(result):
+        action = next(
+            row for row in result["actions"]
+            if row["operation"] == "execution_agent_career_search"
+        )
+        return json.loads(Path(action["payload_file"]).read_text())
+
+    def apply_no_result(request):
+        response = {key: request[key] for key in ("schema_version", "window_key", "request_id", "evidence_hash")}
+        response.update(decided_by="execution-agent:test", results=[{
+            "person_key": person_key, "status": "no_result", "queries": ["Alice recent position"],
+            "reason": "No verified changes were found.", "findings": [],
+        }])
+        input_file = tmp_path / "search-result.json"
+        input_file.write_text(json.dumps(response))
+        cli.command_career_search_apply(argparse.Namespace(input=input_file), paths)
+
+    original = search_request(tick())
+    apply_no_result(original)
+    assert delivered == []
+
+    clock[0] = weekly_due_at
+    first_due = tick()
+    tail = search_request(first_due)
+    assert tail["window_key"] == original["window_key"]
+    assert datetime.fromisoformat(tail["search_since"]) == requested_at
+    assert datetime.fromisoformat(tail["search_until"]) == weekly_due_at
+    assert first_due["weekly_waiting_for_career_search"] is True
+    assert first_due["public_delivery_blocked"] is True
+    assert delivered == []
+
+    if search_finishes:
+        apply_no_result(tail)
+        clock[0] += timedelta(minutes=1)
+    else:
+        clock[0] += timedelta(minutes=11)
+    resumed = tick()
+    assert resumed["weekly_waiting_for_career_search"] is False
+    assert delivered == ["weekly"]
+    progress = resumed["career_search_progress"]
+    assert datetime.fromisoformat(progress["coverage_through"]) == (
+        weekly_due_at if search_finishes else requested_at
+    )
+    assert progress["pending_count"] == (0 if search_finishes else 1)
+
+
 def test_scheduled_search_requires_fact_review_then_enters_weekly_with_source(
     tmp_path, monkeypatch
 ):

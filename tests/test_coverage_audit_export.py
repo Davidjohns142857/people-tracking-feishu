@@ -128,6 +128,54 @@ class CoverageAuditTests(unittest.TestCase):
         self.assertFalse(future_only["healthy_comparable_in_window"])
         self.assertIsNone(future_only["last_observed_at_as_of_until"])
 
+    def test_baseline_and_failed_observation_counts_are_separate_by_channel(self):
+        self.observe("baseline-only", "2026-11-12T00:00:00Z", "baseline", source="private-source-b")
+        self.observe("limited-unchanged", "2026-11-13T00:00:00Z", "unchanged", source="private-source-b")
+        self.db.execute(
+            "UPDATE observations SET quality_json=? WHERE observation_id='private-observation-limited-unchanged'",
+            ('{"usable":false,"note":"PRIVATE-SCAN-QUALITY"}',),
+        )
+        result = self.export()
+        coverage = result["window_coverage"]
+        self.assertEqual(coverage["healthy_baseline_sources"], 1)
+        self.assertEqual(coverage["healthy_comparable_sources"], 1)
+        self.assertEqual(coverage["sources_with_failed_observations"], 1)
+        self.assertEqual(coverage["by_source_kind"]["homepage"], {
+            "current_enabled_sources": 2,
+            "sources_observed": 2,
+            "healthy_baseline_sources": 1,
+            "healthy_comparable_sources": 1,
+            "sources_with_failed_observations": 1,
+            "current_enabled_sources_not_observed": 0,
+        })
+        source = next(row for row in result["source_diagnostics"] if row["healthy_baseline_in_window"])
+        self.assertFalse(source["healthy_comparable_in_window"])
+        self.assertNotIn("PRIVATE-SCAN-QUALITY", json.dumps(result))
+
+    def test_scan_receipts_use_only_aggregate_fields_and_require_completion_by_cutoff(self):
+        metrics = json.dumps({"validation": {"coverage_by_kind": {
+            "homepage": {
+                "enabled": 10, "planned": 3, "attempted": 3, "failed": 2, "healthy_baselines": 1,
+                "error_rate": 2 / 3, "exceeds_error_limit": True, "status": "partial", "token": "PRIVATE-SCAN-SECRET",
+            },
+            "linkedin": {"planned": "PRIVATE-SCAN-NOT-COUNT", "status": "PRIVATE-SCAN-NOT-STATUS"},
+            "PRIVATE-SCAN-NOT-KIND": {"planned": 2},
+        }}})
+        self.db.execute("UPDATE runtime_runs SET metrics_json=? WHERE run_id='private-runtime'", (metrics,))
+        self.db.execute("INSERT INTO runtime_runs VALUES(?,?,?,?,?,?)", (
+            "late-scan", "scan", "completed", "2026-11-10T00:00:00Z", "2026-11-16T00:00:00Z", metrics,
+        ))
+        result = self.export()
+        recent, late = result["runtime_runs"]["diagnostics"]
+        coverage = recent["scan_coverage_by_kind"]
+        self.assertEqual(coverage["homepage"]["planned"], 3)
+        self.assertEqual(coverage["homepage"]["healthy_baselines"], 1)
+        self.assertTrue(coverage["homepage"]["exceeds_error_limit"])
+        self.assertIsNone(coverage["linkedin"]["planned"])
+        self.assertEqual(coverage["linkedin"]["status"], "unknown")
+        self.assertIsNone(late["scan_coverage_by_kind"])
+        self.assertNotIn("PRIVATE-SCAN-", json.dumps(result))
+
     def test_anonymous_export_does_not_leak_identity_urls_bodies_or_secrets(self):
         result = self.export()
         output = json.dumps(result, ensure_ascii=False)

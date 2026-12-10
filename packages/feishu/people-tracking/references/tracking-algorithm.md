@@ -9,8 +9,9 @@
 3. 抽取身份区、任职/教育、论文、项目、奖项、仓库等稳定条目。
 4. 对稳定 ID 和归一化文本计算 manifest；忽略导航、cookie、顺序抖动和 Scholar 引用排序噪声。
 5. 首次健康观察建立 baseline，只能表述为“建立基线”。普通变化先成为 candidate；第二次一致观察才成为 changed。可靠 LinkedIn 公开经历变化按既有质量门执行。
-6. 304 必须用当前比较器重验已有候选；候选只剩 `www` ID 迁移、页脚或其他新噪声时清除，不得快速确认。来源失败、部分页面和 search-index 不得覆盖旧基线。
-7. Homepage 的 status 0/408/425/500/502/503/504 最多重试一次并使用稳定退避；证书、WAF/CAPTCHA、authwall 和其他确定性错误不重试。
+6. 明确职业、论文或其他具体状态可先形成单条待审事实；部分有实质内容的未定性条目按自身差异重复观察。条目确认、审核请求去重和日期口径见 [跨类别变化与事实审核](material-signals.md)。
+7. 304 必须用当前比较器重验已有候选；候选只剩 `www` ID 迁移、页脚或其他新噪声时清除，不得快速确认。来源失败、部分页面和 search-index 不得覆盖旧基线。
+8. Homepage 的 status 0/408/425/500/502/503/504 最多重试一次并使用稳定退避；证书、WAF/CAPTCHA、authwall 和其他确定性错误不重试。
 
 来源 `source_routes[]` 只登记匿名公开 URL。`configure` 只更新抓取路线；`soft_retire` 只关闭后续调度；`replace` 新增经身份核验的来源并软退役旧来源。三者均不得删除历史 observation、candidate 或 baseline。
 

@@ -2,6 +2,15 @@
   "schema_version": "people-tracking-feishu-handoff-v1",
   "release": "@@VERSION@@",
   "first_read": "AGENT_START_HERE.md",
+  "grokbot": {
+    "reference": "packages/feishu/people-tracking/references/grokbot-deployment.md",
+    "deploy": ["python3", "-B", "grokbot_deploy.py"],
+    "control_acceptance": ["people-tracking-feishu", "grokbot-acceptance", "--json"],
+    "delivery_acceptance": ["people-tracking-feishu", "grokbot-delivery-check", "--json"],
+    "operations": ["people-tracking-feishu", "operations", "actions", "--json"],
+    "operations_repository": "Davidjohns142857/people-tracking-ops",
+    "preserve_existing_routine": true
+  },
   "artifact_trust_policy": {
     "required_sibling_assets": [
       "people-tracking-feishu-@@VERSION@@.zip",
@@ -47,6 +56,13 @@
     "review_export": ["people-tracking-feishu", "review-export", "--output", "REVIEW_REQUESTS.json", "--json"],
     "review_apply": ["people-tracking-feishu", "review-apply", "--input", "REVIEW_DECISIONS.json", "--json"],
     "career_search_apply": ["people-tracking-feishu", "career-search-apply", "--input", "CAREER_SEARCH_RESULTS.json", "--json"],
+    "conference_watch_apply": ["people-tracking-feishu", "conference-watch-apply", "--input", "CONFERENCE_RESULTS.json", "--json"],
+    "review_supplement": ["people-tracking-feishu", "review-supplement", "--input", "SUPPLEMENT.json", "--json"],
+    "local_acceptance_reference": ["packages/feishu/people-tracking/references/local-acceptance.md"],
+    "local_preflight": ["python3.12", "-B", "local_preflight.py", "--root", "NEW_ISOLATED_ROOT"],
+    "local_http_validation": ["people-tracking-feishu", "validation-profile", "smoke", "--root", "EMPTY_TEST_ROOT", "--subject-name", "Synthetic Control", "--json"],
+    "control_single_source": ["people-tracking-feishu", "control-scan", "--source-id", "SOURCE_ID", "--json"],
+    "control_reconcile": ["people-tracking-feishu", "validation-profile", "reconcile", "--root", "CONTROL_ROOT", "--json"],
     "coverage_audit": ["python3", "scripts/export_coverage_audit.py", "--database", "DATABASE", "--since", "SINCE_WITH_TIMEZONE", "--until", "UNTIL_WITH_TIMEZONE", "--output", "NEW_COVERAGE.json"],
     "discovery_audit": ["python3", "scripts/export_discovery_audit.py", "--database", "DATABASE", "--since", "SINCE_WITH_TIMEZONE", "--until", "UNTIL_WITH_TIMEZONE", "--output", "NEW_DISCOVERY.json"]
   },
@@ -59,6 +75,7 @@
     "scholar_policy": "fixed weekly phase plus per-run/day/week budgets, persistent 429 circuit, and half-open canary",
     "career_discovery_policy": "weekly bounded host-Agent public search for active people with past-year activity evidence; consume execution_agent_career_search.payload_file and career-search-apply; verified discoveries enter standard review, never direct publication; preserve event/source/observation dates and deduplicate across windows",
     "career_failure_policy": "search unavailable or unfinished is developer status, not proof of no change and not a gate on unrelated approved weekly facts",
+    "control_acceptance_policy": "isolated HTTP smoke is local evidence only; target acceptance requires roster readback, public version/body SHA-256 and target runner observations joined by version and run/observation IDs",
     "scheduler_upgrade_policy": "reload Skill/runtime and run upgrade-resume; refresh only the payload message on the existing job ID and verify unchanged schedule and delivery",
     "existing_upgrade_policy": "reuse validated enabled config and database; no onboarding, bootstrap, user settings questions or blanket full scan; continue developer diagnostics without rolling back on provider/roster waits"
   },

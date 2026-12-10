@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from .debug_status import is_debug_name, record_fetch
+from .debug_status import COMPARISON_DECISIONS, is_debug_name, record_fetch, link_fetch_observation, control_binding
 
 import hashlib
 import json
 import math
 import re
+from collections import Counter
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -182,14 +183,18 @@ def _fetch_with_policy(
 
     retries = 0
     waited = 0.0
+    route_attempts = []
     maximum_retries = min(1, max(0, int(homepage_retries)))
     while True:
         observation = _fetch(source)
+        route_attempts.extend(getattr(observation, "route_attempts", []))
         if (
             source.get("kind") != "homepage"
             or not _homepage_retryable(observation)
             or retries >= maximum_retries
         ):
+            if route_attempts:
+                observation.route_attempts = route_attempts
             return observation, retries, waited
         delay = _homepage_retry_delay(
             source,
@@ -554,6 +559,117 @@ def _scan_validation(
     }
 
 
+def _scan_coverage_by_kind(
+    *,
+    selected_kinds: tuple[str, ...],
+    enabled: list[dict[str, Any]],
+    due_or_requested: list[dict[str, Any]],
+    planned: list[dict[str, Any]],
+    outcomes: list[dict[str, Any]],
+    observation_errors: list[dict[str, Any]],
+    max_error_rate: float,
+) -> dict[str, Any]:
+    """Count actual scan phases, including failed attempts without observations."""
+
+    counts = {
+        kind: dict.fromkeys(
+            ("enabled", "due_or_requested", "planned", "observed", "failed",
+             "healthy_baselines", "healthy_comparable", "healthy_without_comparison"),
+            0,
+        )
+        for kind in SOURCE_KINDS
+    }
+    for field, sources in (
+        ("enabled", enabled),
+        ("due_or_requested", due_or_requested),
+        ("planned", planned),
+        ("observed", outcomes),
+        ("failed", observation_errors),
+    ):
+        for source in sources:
+            counts[source["kind"]][field] += 1
+    attempted_without_observation = _counts(error["kind"] for error in observation_errors)
+    for item in outcomes:
+        channel = counts[item["kind"]]
+        if item["health_status"] != "healthy" or item["decision"] in _ERROR_DECISIONS:
+            channel["failed"] += 1
+        elif item["decision"] == "baseline":
+            channel["healthy_baselines"] += 1
+        elif item["compared_with_baseline"]:
+            channel["healthy_comparable"] += 1
+        else:
+            channel["healthy_without_comparison"] += 1
+
+    result = {}
+    for kind, channel in counts.items():
+        attempted = channel["observed"] + attempted_without_observation.get(kind, 0)
+        deferred = channel["due_or_requested"] - channel["planned"]
+        not_attempted = channel["planned"] - attempted
+        error_rate = channel["failed"] / attempted if attempted else None
+        if not channel["enabled"]:
+            status = "no_enabled_sources"
+        elif kind not in selected_kinds:
+            status = "not_selected"
+        elif not channel["due_or_requested"]:
+            status = "not_due_or_requested"
+        elif not attempted:
+            status = "not_attempted"
+        elif channel["failed"] == attempted:
+            status = "failed"
+        elif deferred or not_attempted or channel["failed"] or channel["healthy_without_comparison"]:
+            status = "partial"
+        else:
+            status = "checked"
+        result[kind] = {
+            **channel,
+            "attempted": attempted,
+            "not_planned": channel["enabled"] - channel["planned"],
+            "deferred_before_plan": deferred,
+            "planned_not_attempted": not_attempted,
+            "error_rate": round(error_rate, 6) if error_rate is not None else None,
+            "exceeds_error_limit": error_rate > max_error_rate if error_rate is not None else None,
+            "status": status,
+        }
+    return result
+
+
+def control_source_due(state: PortableState, config: dict[str, Any], *, now: datetime) -> bool:
+    """Opt-in cadence for one authority-bound control page, including recovery cooldown.
+
+    The caller must first finish the normal authoritative sync gates. This function
+    never makes the production roster authoritative or marks a scan completed.
+    """
+    policy = config.get("schedule", {}).get("control_page") or {}
+    if not policy.get("enabled"):
+        return False
+    interval = policy.get("interval_minutes", 15)
+    if type(interval) is not int or interval not in range(15, 61):
+        raise ValueError("control_page.interval_minutes must be between 15 and 60")
+    source = control_binding(state, config, policy.get("source_id", ""))
+    queue = state.get_meta("network_recovery_queue", {})
+    if _recovery_deferral(queue.get(source["source_id"], {}), now=now):
+        return False
+    fetch = state.get_meta("control_debug_fetch:" + source["source_id"], {})
+    last = _parse_iso_time(fetch.get("attempted_at"))
+    # A normal scan counts as the latest control attempt, even if its parser failed.
+    if last and now - last < timedelta(minutes=interval):
+        return False
+    return True
+
+
+def scan_control_source(
+    state: PortableState, paths: RuntimePaths, config: dict[str, Any], *,
+    source_id: str, force_full_fetch: bool = True,
+) -> dict[str, Any]:
+    """Run the normal observation chain for exactly one enrolled test source."""
+    binding = control_binding(state, config, source_id)
+    result = scan_due(state, paths, config, source_ids=[source_id], strict_source_ids=True,
+                      source_kinds=["homepage"], force_full_fetch=force_full_fetch)
+    result["control_source"] = {"source_id": source_id, "record_id": binding["record_id"],
+                                "source_ref": binding["source_ref"], "scope": "targeted_test_source"}
+    return result
+
+
 def scan_due(
     state: PortableState,
     paths: RuntimePaths,
@@ -563,6 +679,7 @@ def scan_due(
     force_full_fetch: bool = False,
     source_kinds: list[str] | tuple[str, ...] | None = None,
     source_ids: list[str] | tuple[str, ...] | None = None,
+    strict_source_ids: bool = False,
     max_error_rate: float = 0.10,
     homepage_retries: int = 1,
     homepage_backoff_seconds: float = _HOMEPAGE_RETRY_BACKOFF_SECONDS,
@@ -579,20 +696,22 @@ def scan_due(
     # No credential is read and no model/API is instantiated; grey-zone evidence
     # is exported for the Agent executing the Skill at report preparation time.
     _assert_execution_agent_review_policy(config)
-    tracker_run = state.tracker.start_run("feishu-portable-scan")
-    runtime_run = state.begin_run("scan")
-    started = perf_counter()
-    timing: dict[str, float] = {}
-    opportunities: dict[str, int] = {}
-    enabled_sources = [
+    all_enabled_sources = [
         {**source, "person_key": person["person_key"], "canonical_name": person["canonical_name"]}
         for person in state.tracker.list_people()
         for source in person["sources"]
         if int(source.get("tracking_enabled", 1)) == 1
-        and source.get("kind") in selected_kinds
+        and source.get("kind") in SOURCE_KINDS
     ]
+    enabled_sources = [source for source in all_enabled_sources if source["kind"] in selected_kinds]
     explicitly_selected = {str(value) for value in source_ids or [] if str(value)}
-    if force_all:
+    if strict_source_ids:
+        if force_all or not explicitly_selected:
+            raise ValueError("strict source selection requires source IDs and forbids force_all")
+        selected_sources = [s for s in enabled_sources if s["source_id"] in explicitly_selected]
+        if {s["source_id"] for s in selected_sources} != explicitly_selected:
+            raise ValueError("strict source selection contains a missing or disabled source")
+    elif force_all:
         selected_sources = enabled_sources
     else:
         due = [
@@ -617,6 +736,12 @@ def scan_due(
                 str(item.get("source_id") or ""),
             ),
         )
+    due_or_requested = selected_sources
+    tracker_run = state.tracker.start_run("feishu-portable-scan")
+    runtime_run = state.begin_run("scan")
+    started = perf_counter()
+    timing: dict[str, float] = {}
+    opportunities: dict[str, int] = {}
     budget_now = datetime.now(timezone.utc)
     recovery = RecoveryManager(state, tracker_run)
     recovery.metrics["retry_not_due"] = 0
@@ -633,6 +758,17 @@ def scan_due(
     selected_sources, scholar_budget = _apply_scholar_run_budget(
         state, selected_sources, config, now=budget_now
     )
+    # All selection paths use the same identity and confirmed-baseline context.
+    # person().sources and list_due_sources expose different projections.
+    fetch_context = {
+        row["source_id"]: dict(row) for row in state.db.execute(
+            """SELECT s.source_id,s.snapshot_json,p.aliases_json,p.profile_json,
+                      CASE WHEN json_valid(s.quality_json)
+                      THEN json_extract(s.quality_json, '$.usable') END AS _stored_quality_usable
+               FROM sources s JOIN people p USING(person_key)"""
+        )
+    }
+    selected_sources = [{**source, **fetch_context.get(source["source_id"], {})} for source in selected_sources]
     sources, full_fetch_planned = _prepare_fetches(
         selected_sources,
         force_full_fetch=force_full_fetch,
@@ -645,6 +781,7 @@ def scan_due(
     homepage_attempted = 0
     homepage_retries = 0
     homepage_retry_wait_seconds = 0.0
+    homepage_route_attempts: Counter[tuple[str, str]] = Counter()
     scholar_stopped = False
     try:
         for source in sources:
@@ -668,6 +805,7 @@ def scan_due(
             fetch_started = perf_counter()
             debug_fetch = source.get("kind") == "homepage" and is_debug_name(source.get("canonical_name", ""))
             debug_attempted_at = datetime.now(timezone.utc).isoformat() if debug_fetch else None
+            debug_receipt_id = None
             try:
                 observation, retries, waited = _fetch_with_policy(
                     source,
@@ -676,10 +814,13 @@ def scan_due(
                 )
                 homepage_retries += retries
                 homepage_retry_wait_seconds += waited
-                observation = recovery.recover(source, observation, _fetch)
+                recovered = recovery.recover(source, observation, _fetch)
+                if recovered is not observation and getattr(observation, "route_attempts", []):
+                    recovered.route_attempts = observation.route_attempts + getattr(recovered, "route_attempts", [])
+                observation = recovered
             except Exception as exc:
                 if debug_attempted_at:
-                    record_fetch(state, source, debug_attempted_at, None)
+                    record_fetch(state, source, debug_attempted_at, None, run_id=tracker_run)
                 observation_errors.append(
                     {
                         "source_id": source["source_id"],
@@ -694,8 +835,10 @@ def scan_due(
                 timing["fetch_seconds"] = timing.get("fetch_seconds", 0.0) + (
                     perf_counter() - fetch_started
                 )
+            for attempt in getattr(observation, "route_attempts", []):
+                homepage_route_attempts[attempt["route"], attempt["outcome"]] += 1
             if debug_attempted_at:
-                record_fetch(state, source, debug_attempted_at, observation)
+                debug_receipt_id = record_fetch(state, source, debug_attempted_at, observation, run_id=tracker_run)
             if source.get("kind") == "scholar":
                 if int(observation.status_code or 0) == 429:
                     scholar_budget["stopped_on_429"] = True
@@ -725,6 +868,9 @@ def scan_due(
                     timing_sink=timing,
                     ai_usage_sink=opportunities,
                 )
+                if debug_receipt_id:
+                    link_fetch_observation(state, debug_receipt_id, run_id=tracker_run,
+                                           source_id=source["source_id"], observed_at=observation.observed_at)
             except Exception as exc:
                 observation_errors.append(
                     {
@@ -774,6 +920,12 @@ def scan_due(
                     "kind": source["kind"],
                     "decision": decision.status,
                     "health_status": decision.health_status,
+                    "compared_with_baseline": (
+                        bool(source.get("snapshot_json")) and decision.health_status == "healthy"
+                        and decision.status in COMPARISON_DECISIONS
+                        and decision.quality_usable is not False
+                        and (observation.status_code != 304 or source.get("_stored_quality_usable") != 0)
+                    ),
                     "summary": decision.summary,
                 }
             )
@@ -802,6 +954,15 @@ def scan_due(
             full_fetch_attempted=full_fetch_attempted,
             observation_errors=len(observation_errors),
         )
+        validation["coverage_by_kind"] = _scan_coverage_by_kind(
+            selected_kinds=selected_kinds,
+            enabled=all_enabled_sources,
+            due_or_requested=due_or_requested,
+            planned=sources,
+            outcomes=outcomes,
+            observation_errors=observation_errors,
+            max_error_rate=max_error_rate,
+        )
         metrics = {
             "tracker_run_id": tracker_run,
             "tracker_run_status": tracker_run_status,
@@ -814,6 +975,7 @@ def scan_due(
             "force_full_fetch": force_full_fetch,
             "source_kinds": list(selected_kinds),
             "explicit_source_ids": sorted(explicitly_selected),
+            "strict_source_ids": strict_source_ids,
             "full_fetch_planned": full_fetch_planned,
             "full_fetch_attempted": full_fetch_attempted,
             "homepage_planned": homepage_planned,
@@ -822,6 +984,10 @@ def scan_due(
             "homepage_backoff_seconds": retry_backoff,
             "homepage_retries": homepage_retries,
             "homepage_retry_wait_seconds": round(homepage_retry_wait_seconds, 6),
+            "homepage_route_attempts": [
+                {"route": route, "outcome": outcome, "count": count}
+                for (route, outcome), count in sorted(homepage_route_attempts.items())
+            ],
             "validation": validation,
             "decisions": _counts(item["decision"] for item in outcomes),
             "health": _counts(item["health_status"] for item in outcomes),

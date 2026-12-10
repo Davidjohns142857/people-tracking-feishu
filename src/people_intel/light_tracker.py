@@ -20,6 +20,8 @@ from typing import Any, Callable, Iterable, Literal
 
 from pypinyin import Style, lazy_pinyin
 
+from .material_signals import is_academic_service_appointment, material_fact
+
 
 SOURCE_KINDS = ("homepage", "scholar", "github", "linkedin")
 MEANINGFUL_CATEGORIES = {
@@ -109,6 +111,122 @@ def normalize_key(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
+_ACADEMIC_STATUS_PATTERNS = {
+    "accepted": r"\baccept(?:ed|ance)\b|录用|接收",
+    "published": r"\bpublished\b|正式发表|已发表|见刊",
+    "withdrawn": r"\bwithdrawn\b|已撤稿|撤回论文",
+    "retracted": r"\bretracted\b|正式撤稿",
+    "oral": r"\boral\b|口头报告",
+    "spotlight": r"\bspotlight\b|聚光灯",
+    "poster": r"\bposter\b|海报展示",
+    "highlight": r"\bhighlight\b|亮点论文",
+    "best_paper": r"\bbest[-\s]+paper\b|最佳论文",
+    "outstanding_paper": r"\b(?:outstanding|distinguished)[-\s]+paper\b|杰出论文|优秀论文",
+    "award": r"\b(?:award(?:ed)?|winner|won|finalist|runner[-\s]+up|honou?rable mention)\b|获奖|获得.{0,12}奖|提名|优胜",
+}
+_ACADEMIC_VENUE = re.compile(
+    r"\b(CVPR|ICCV|ECCV|NeurIPS|NIPS|ICML|ICLR|ACL|EMNLP|NAACL|AAAI|IJCAI|"
+    r"KDD|SIGIR|SIGGRAPH|WSDM|WWW|ICRA|IROS|RSS|CoRL|AISTATS|COLT|UAI|CHI|"
+    r"ICSE|ISSTA|SOSP|OSDI|NSDI|POPL|PLDI|TMLR|JMLR|TPAMI|arXiv)\b"
+    r"(?:[\s'’]*(20\d{2}|\d{2})(?!\d))?",
+    re.I,
+)
+_ACADEMIC_VENUE_ALIASES = (
+    (r"conference on computer vision and pattern recognition", "CVPR"),
+    (r"international conference on computer vision", "ICCV"),
+    (r"european conference on computer vision", "ECCV"),
+    (r"international conference on machine learning", "ICML"),
+    (r"international conference on learning representations", "ICLR"),
+    (r"neural information processing systems", "NeurIPS"),
+)
+
+
+def academic_status_signature(value: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Extract review-worthy assertions, never infer that they are true.
+
+    Bibliographic page/volume/citation enrichment does not change this signature.
+    Separate status labels preserve accepted -> oral/award/published transitions.
+    """
+    value = normalize_text(str(value or ""))
+    for pattern, alias in _ACADEMIC_VENUE_ALIASES:
+        value = re.sub(pattern, alias, value, flags=re.I)
+    statuses = tuple(sorted(
+        name for name, pattern in _ACADEMIC_STATUS_PATTERNS.items()
+        if re.search(pattern, value, re.I)
+    ))
+    venues = tuple(sorted({
+        ("neurips" if match[1].casefold() == "nips" else match[1].casefold())
+        + (":" + ("20" + match[2] if len(match[2] or "") == 2 else match[2]) if match[2] and match[1].casefold() != "arxiv" else "")
+        for match in _ACADEMIC_VENUE.finditer(value)
+    }))
+    return statuses, venues
+
+
+def academic_venue_identity(value: str) -> str:
+    """Retain unfamiliar journal/conference names while ignoring bibliography."""
+    statuses, venues = academic_status_signature(value)
+    if statuses or venues:
+        return json.dumps([statuses, venues], ensure_ascii=False)
+    text = normalize_text(str(value or ""))
+    text = re.sub(r"\b(?:vol(?:ume)?\.?|issue|pp\.?|pages?|doi|isbn|issn)\s*[:.]?\s*[^;]*", "", text, flags=re.I)
+    text = re.sub(r"\b\d+\s*[-–]\s*\d+\b", "", text)
+    text = re.sub(r"\b\d+\s*\(\s*\d+\s*\)", "", text)
+    return normalize_key(text) if re.search(r"[a-z]{3}|[\u4e00-\u9fff]{2}", text, re.I) else ""
+
+
+def is_actionable_academic_item(
+    *, action: str, item: dict[str, Any], source_kind: str
+) -> bool:
+    """Route bounded new academic evidence to the Agent, not to publication."""
+    if action not in {"addition", "modification"} or source_kind == "github":
+        return False
+    category = str(item.get("category") or "content").casefold()
+    before = str(item.get("before") or "")
+    after = str(item.get("after") or item.get("text") or "")
+    old_attributes = item.get("before_attributes") or {}
+    new_attributes = item.get("after_attributes") or item.get("attributes") or {}
+    if not isinstance(old_attributes, dict) or not isinstance(new_attributes, dict):
+        return False
+    before_probe = " ".join([before, *(str(old_attributes.get(key) or "") for key in ("venue", "status", "award"))])
+    after_probe = " ".join([after, *(str(new_attributes.get(key) or "") for key in ("venue", "status", "award"))])
+    old_status, old_venues = academic_status_signature(before_probe)
+    new_status, new_venues = academic_status_signature(after_probe)
+    if not normalize_key(after_probe) or normalize_key(after_probe) in NOISE_TEXT:
+        return False
+    if action == "addition":
+        return category in {"publication", "award"} and bool(
+            item.get("stable_id") or new_attributes or new_status or new_venues
+        )
+    if normalize_key(before_probe) == normalize_key(after_probe):
+        return False
+    if category == "award":
+        return bool(new_status and (new_status != old_status or new_venues != old_venues))
+    if category == "publication" and academic_venue_identity(str(new_attributes.get("venue") or "")) not in {
+        "", academic_venue_identity(str(old_attributes.get("venue") or ""))
+    }:
+        return True
+    academic_context = category == "publication" or bool(new_venues or old_venues)
+    return academic_context and bool(
+        new_status != old_status and (new_status or old_status)
+        or new_venues != old_venues and new_venues
+    )
+
+
+def academic_signal_item_key(action: str, item: dict[str, Any]) -> str:
+    """Identify the resulting fact independently of unrelated page changes."""
+    attributes = item.get("after_attributes") or item.get("attributes") or {}
+    attributes = attributes if isinstance(attributes, dict) else {}
+    after = str(item.get("after") or item.get("text") or "")
+    basis = {
+        "category": item.get("category"),
+        "identity": item.get("stable_id") or item.get("after_stable_id") or normalize_key(after),
+        "status": academic_status_signature(" ".join([after, *(str(attributes.get(key) or "") for key in ("venue", "status", "award"))])),
+        "venue": academic_venue_identity(str(attributes.get("venue") or "")),
+        "attributes": {key: normalize_key(str(attributes.get(key) or "")) for key in ("title", "year") if attributes.get(key)},
+    }
+    return _sha(json.dumps(basis, ensure_ascii=False, sort_keys=True), 32)
+
+
 def is_actionable_career_item(
     *, action: str, item: dict[str, Any], source_kind: str
 ) -> bool:
@@ -174,7 +292,11 @@ def is_actionable_career_item(
             str(attributes.get("description") or ""),
             str(attributes.get("summary") or ""),
         ))
-        return {normalize_key(match.group(0)) for match in _CAREER_CLAIM.finditer(evidence)}
+        return {
+            normalize_key(match.group(0))
+            for match in _CAREER_CLAIM.finditer(evidence)
+            if not is_academic_service_appointment(match.group(0))
+        }
 
     old_claims = claims(before, before_attributes) if action == "modification" else set()
     new_claims = claims(after, after_attributes)
@@ -777,6 +899,7 @@ class FetchObservation:
         "search_index",
         "search_index_discovery_cache",
     ] = "direct"
+    route_attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -805,6 +928,11 @@ class ChangeDecision:
     # The ordinary snapshot/candidate transition remains independent.
     actionable_signals: list[dict[str, Any]] = field(default_factory=list)
     routed_career_items: list[dict[str, Any]] = field(default_factory=list)
+    academic_signals: list[dict[str, Any]] = field(default_factory=list)
+    routed_academic_items: list[dict[str, Any]] = field(default_factory=list)
+    material_signals: list[dict[str, Any]] = field(default_factory=list)
+    routed_material_items: list[dict[str, Any]] = field(default_factory=list)
+    material_candidates: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _item(
@@ -1548,6 +1676,73 @@ def extract_snapshot(
     return _annotate_snapshot_parser_quality(snapshot)
 
 
+def homepage_response_fingerprint(
+    *, status_code: int, final_url: str | None, body: object, headers: object = None,
+) -> str | None:
+    """Shared bounded challenge detection for fetch selection and observation.
+
+    A research paper can mention CAPTCHA or unusual traffic. Access controls
+    require response/header, challenge UI, URL or script context instead.
+    """
+    if isinstance(body, bytes):
+        prefix = body[:16_384].decode("utf-8", errors="replace").casefold()
+    elif isinstance(body, str):
+        prefix = body.encode("utf-8", errors="replace")[:16_384].decode("utf-8", errors="replace").casefold()
+    else:
+        prefix = ""
+
+    def header(name: str) -> str:
+        getter = getattr(headers, "get", None)
+        value = getter(name) if callable(getter) else None
+        items = getattr(headers, "items", None)
+        if value in (None, "") and callable(items):
+            value = next((v for k, v in items() if str(k).casefold() == name.casefold()), "")
+        return re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or "")).strip()[:160].casefold()
+
+    server, cf_mitigated, generator = header("Server"), header("CF-Mitigated"), header("X-Generator")
+    final = (final_url or "").casefold()
+    if cf_mitigated == "challenge" or (
+        "challenges.cloudflare.com" in prefix and ("just a moment" in prefix or "_cf_chl" in prefix)
+    ):
+        return "cloudflare_challenge"
+    if "cloudflare" in server and any(marker in prefix for marker in (
+        "sorry, you have been blocked", "cf-error-details", "attention required! | cloudflare",
+    )):
+        return "cloudflare_block"
+    if "errors.edgesuite.net" in prefix or ("access denied" in prefix and "reference #18" in prefix):
+        return "akamai_access_denied"
+    if "captcha" in prefix and "challenge" in prefix and any(marker in prefix for marker in (
+        "window.requestid", "verify you are human", "security verification", "captcha-delivery.com",
+    )):
+        return "captcha_challenge"
+    if any(marker in prefix for marker in (
+        "enable javascript and cookies to continue", "security verification",
+        "checking if the site connection is secure",
+    )):
+        return "browser_verification"
+    for match in re.finditer(r"<(?:title|h1)\b[^>]*>([^<]{0,100})</(?:title|h1)>", prefix):
+        if normalize_text(match.group(1)).strip(" .!…") in {
+            "captcha", "captcha verification", "verify you are human", "checking your browser",
+            "just a moment", "authentication required", "authentication wall",
+        }:
+            return "browser_verification"
+    if "unusual traffic" in prefix and ("/sorry/" in final or "our systems have detected" in prefix):
+        return "google_unusual_traffic"
+    if any(marker in final for marker in ("/authwall", "/checkpoint/challenge")):
+        return "authentication_wall"
+    if status_code == 403 and (
+        "drupal" in generator or "/system/403" in final or ("access denied" in prefix and "drupal" in prefix)
+    ):
+        return "origin_access_denied"
+    if "lander_system" in prefix or "parking-lander" in prefix:
+        return "parking_page"
+    if len(prefix) < 2_000 and re.search(r"window\.location(?:\.href)?\s*=|location\.replace\s*\(", prefix):
+        return "client_redirect_stub"
+    if status_code in {401, 403}:
+        return f"http_{status_code}_access_denied"
+    return None
+
+
 def health_status(observation: FetchObservation, expected_kind: str) -> tuple[str, str]:
     code = observation.status_code
     if code in {404, 410}:
@@ -1584,7 +1779,14 @@ def health_status(observation: FetchObservation, expected_kind: str) -> tuple[st
     final = (observation.final_url or "").casefold()
     text = observation.body.decode(errors="ignore") if isinstance(observation.body, bytes) else str(observation.body or "")
     probe = f"{final} {text[:10000]}".casefold()
-    blockers = {
+    if expected_kind == "homepage":
+        fingerprint = homepage_response_fingerprint(
+            status_code=code, final_url=observation.final_url, body=observation.body,
+            headers=getattr(observation, "_diagnostic_headers", None),
+        )
+        if fingerprint:
+            return "blocked", f"access_fingerprint={fingerprint}"
+    blockers = {} if expected_kind == "homepage" else {
         "captcha": "captcha",
         "unusual traffic": "Google unusual traffic",
         "authwall": "authentication wall",
@@ -1855,6 +2057,37 @@ def assess_snapshot(
     return max(0.0, round(score, 3)), reasons, usable
 
 
+def _non_paper_fact(action: str, item: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    fact = material_fact(action=action, item=item, source_kind=kind)
+    if fact and fact["family"] == "award" and item.get("category") == "publication":
+        after = str(item.get("after") or item.get("text") or "")
+        if set(academic_status_signature(after)[0]) & {"best_paper", "outstanding_paper"}:
+            return None
+    return fact
+
+
+def _unclear_material_item(action: str, item: dict[str, Any]) -> bool:
+    """Keep a bounded, explainable item diff when the exact state is unclear."""
+    if item.get("field") == "visible_content_fingerprint":
+        return False
+    category = item.get("category")
+    if category not in {"project", "repository", "award", "education", "research", "content"}:
+        return False
+    if category == "content" and not (item.get("after_stable_id") or item.get("stable_id")):
+        return False
+    after = str(item.get("after") or item.get("text") or "")
+    before = str(item.get("before") or "")
+    after_key = normalize_key(after)
+    if len(after_key) < 12 or after_key == normalize_key(before) or after_key in NOISE_TEXT:
+        return False
+    if re.match(r"^(?:last updated|updated on|copyright|最后更新|更新于)\b", after_key):
+        return False
+    # Bare academic-year changes are already a known low-value rollover.
+    return action == "addition" or normalize_key(_CAREER_ACADEMIC_YEAR.sub("", before)) != (
+        normalize_key(_CAREER_ACADEMIC_YEAR.sub("", after))
+    )
+
+
 def compare_snapshots(old: FeatureSnapshot | None, new: FeatureSnapshot) -> ChangeDecision:
     if old is None:
         return ChangeDecision("baseline", 0.0, "建立首次语义基线")
@@ -1952,11 +2185,14 @@ def compare_snapshots(old: FeatureSnapshot | None, new: FeatureSnapshot) -> Chan
             if normalize_key(before.attributes.get(field_name, ""))
             != normalize_key(after.attributes.get(field_name, ""))
         )
+        if scholar_publication and academic_venue_identity(
+            before.attributes.get("venue", "")
+        ) != academic_venue_identity(after.attributes.get("venue", "")):
+            changed_fields = sorted({*changed_fields, "venue"})
         text_changed = normalize_key(before.text) != normalize_key(after.text)
         if scholar_publication:
-            # Authors and venue strings are frequently enriched by Scholar after
-            # indexing. They are retained for display, but only title/year edits
-            # are treated as a substantive change for an existing publication ID.
+            # Ignore author/page/volume enrichment, while retaining changes to
+            # conference identity, presentation level and award/publication status.
             text_changed = False
         if text_changed or changed_fields:
             modifications.append({
@@ -2030,6 +2266,33 @@ def compare_snapshots(old: FeatureSnapshot | None, new: FeatureSnapshot) -> Chan
         else:
             remaining_add.append(added)
     additions, removals = remaining_add, remaining_remove
+    # A heading can change the extractor's category while the linked entity
+    # remains the same. Pair only unique same-link, typed non-paper facts.
+    old_link_counts = Counter(item.stable_id for item in old.items if item.stable_id)
+    new_link_counts = Counter(item.stable_id for item in new.items if item.stable_id)
+    old_by_link = {item.stable_id: item for item in removals if item.stable_id and old_link_counts[item.stable_id] == 1}
+    paired_links = set()
+    for item in additions:
+        link = item.stable_id
+        if not link or new_link_counts[link] != 1 or link not in old_by_link:
+            continue
+        if not _non_paper_fact("addition", asdict(item), new.kind):
+            continue
+        previous = old_by_link[link]
+        paired_links.add(link)
+        changed_fields = sorted(
+            key for key in previous.attributes.keys() | item.attributes.keys()
+            if previous.attributes.get(key) != item.attributes.get(key)
+        )
+        if changed_fields or normalize_key(previous.text) != normalize_key(item.text):
+            modifications.append({
+                "category": item.category, "stable_id": link, "before_stable_id": link, "after_stable_id": link,
+                "before": previous.text, "after": item.text, "before_attributes": previous.attributes,
+                "after_attributes": item.attributes, "changed_fields": changed_fields,
+            })
+    if paired_links:
+        additions = [item for item in additions if item.stable_id not in paired_links]
+        removals = [item for item in removals if item.stable_id not in paired_links]
     identity_changed = any(item["category"] == "identity" for item in modifications)
     meaningful = [
         item for item in [*additions, *removals]
@@ -2056,7 +2319,7 @@ def compare_snapshots(old: FeatureSnapshot | None, new: FeatureSnapshot) -> Chan
         return ChangeDecision(
             "unchanged",
             0.0,
-            "Scholar 论文身份及标题/年份未变化；已忽略 locale、排序、窗口淘汰或元数据补全",
+            "Scholar 论文身份、标题/年份及会议/荣誉状态未变化；已忽略 locale、排序、窗口淘汰或书目补全",
         )
     if not additions and not removals and not modifications and not identity_changed:
         return ChangeDecision("noise", 0.0, "只有计数、排序或页面运行噪声变化")
@@ -2088,7 +2351,10 @@ def compare_snapshots(old: FeatureSnapshot | None, new: FeatureSnapshot) -> Chan
             "changed", max(score, 0.65), "检测到与人物进展相关的稳定内容变化",
             payload["additions"], payload["removals"], payload["modifications"],
         )
-    if sim_distance <= 2:
+    if sim_distance <= 2 and not any(
+        _non_paper_fact("modification", item, new.kind) or _unclear_material_item("modification", item)
+        for item in modifications
+    ):
         return ChangeDecision("noise", 0.1, "版式或极小文本噪声变化")
     return ChangeDecision(
         "ambiguous", max(0.25, min(0.6, sim_distance / 32)), "存在未分类文本变化，建议低成本模型复核",
@@ -2242,6 +2508,19 @@ class LightTracker:
           source_id TEXT NOT NULL, item_key TEXT NOT NULL,
           occurrence INTEGER NOT NULL, active INTEGER NOT NULL,
           signal_id TEXT NOT NULL, first_observed_at TEXT NOT NULL,
+          PRIMARY KEY(source_id,item_key)
+        );
+        CREATE TABLE IF NOT EXISTS academic_signal_routes (
+          source_id TEXT NOT NULL, item_key TEXT NOT NULL,
+          occurrence INTEGER NOT NULL, active INTEGER NOT NULL,
+          signal_id TEXT NOT NULL, first_observed_at TEXT NOT NULL,
+          PRIMARY KEY(source_id,item_key)
+        );
+        CREATE TABLE IF NOT EXISTS material_signal_routes (
+          source_id TEXT NOT NULL, item_key TEXT NOT NULL,
+          occurrence INTEGER NOT NULL, active INTEGER NOT NULL,
+          signal_id TEXT NOT NULL, first_observed_at TEXT NOT NULL,
+          last_run_id TEXT NOT NULL, observations INTEGER NOT NULL, ready INTEGER NOT NULL,
           PRIMARY KEY(source_id,item_key)
         );
         CREATE TABLE IF NOT EXISTS relationships (
@@ -2679,6 +2958,144 @@ class LightTracker:
                         (source_id, row["item_key"]),
                     )
 
+    def _route_actionable_academic_signals(
+        self, source_id: str, kind: str, decision: ChangeDecision, observed_at: str,
+        *, allow_new: bool,
+    ) -> None:
+        """Persist per-fact early-review occurrences inside the observation transaction."""
+        routed_keys: set[str] = set()
+        for action, items in (("addition", decision.additions), ("modification", decision.modifications)):
+            for item in items:
+                if _non_paper_fact(action, item, kind):
+                    continue
+                if not is_actionable_academic_item(action=action, item=item, source_kind=kind):
+                    continue
+                key = academic_signal_item_key(action, item)
+                if key in routed_keys:
+                    continue
+                routed_keys.add(key)
+                existing = self.db.execute(
+                    "SELECT * FROM academic_signal_routes WHERE source_id=? AND item_key=?",
+                    (source_id, key),
+                ).fetchone()
+                fresh = existing is None or not existing["active"]
+                if fresh:
+                    if not allow_new:
+                        continue
+                    occurrence = int(existing["occurrence"] if existing else 0) + 1
+                    signal_id = "academic_" + _sha(f"{source_id}|{key}|{occurrence}", 32)
+                    self.db.execute(
+                        """INSERT INTO academic_signal_routes(
+                             source_id,item_key,occurrence,active,signal_id,first_observed_at
+                           ) VALUES(?,?,?,1,?,?)
+                           ON CONFLICT(source_id,item_key) DO UPDATE SET
+                             occurrence=excluded.occurrence,active=1,
+                             signal_id=excluded.signal_id,first_observed_at=excluded.first_observed_at""",
+                        (source_id, key, occurrence, signal_id, observed_at),
+                    )
+                    first_seen = observed_at
+                else:
+                    signal_id, first_seen = existing["signal_id"], existing["first_observed_at"]
+                signal = {"signal_id": signal_id, "action": action, "item": item, "first_observed_at": first_seen}
+                decision.routed_academic_items.append(signal)
+                if fresh:
+                    decision.academic_signals.append(signal)
+        if allow_new:
+            for row in self.db.execute(
+                "SELECT item_key FROM academic_signal_routes WHERE source_id=? AND active=1", (source_id,)
+            ).fetchall():
+                if row["item_key"] not in routed_keys:
+                    self.db.execute(
+                        "UPDATE academic_signal_routes SET active=0 WHERE source_id=? AND item_key=?",
+                        (source_id, row["item_key"]),
+                    )
+
+    def _route_material_items(
+        self, source_id: str, kind: str, decision: ChangeDecision, observed_at: str,
+        run_id: str, *, has_body: bool, close_missing: bool,
+    ) -> None:
+        """Follow each fact independently of the page hash, in the same savepoint."""
+        seen: set[str] = set()
+        for action, items in (("addition", decision.additions), ("modification", decision.modifications)):
+            for item in items:
+                if is_actionable_career_item(action=action, item=item, source_kind=kind):
+                    continue
+                fact = _non_paper_fact(action, item, kind)
+                if fact:
+                    basis = {"typed": fact["signature"]}
+                elif _unclear_material_item(action, item) and not is_actionable_academic_item(
+                    action=action, item=item, source_kind=kind,
+                ):
+                    # Only a change to this item, not another paragraph on the
+                    # page, can restart its own confirmation.
+                    basis = {
+                        "action": action, "category": item["category"],
+                        "id": item.get("after_stable_id") or item.get("stable_id"),
+                        "after": normalize_key(str(item.get("after") or item.get("text") or "")),
+                    }
+                else:
+                    continue
+                key = _sha(json.dumps(basis, ensure_ascii=False, sort_keys=True), 32)
+                if key in seen:
+                    continue
+                seen.add(key)
+                previous = self.db.execute(
+                    "SELECT * FROM material_signal_routes WHERE source_id=? AND item_key=?",
+                    (source_id, key),
+                ).fetchone()
+                fresh = previous is None or not previous["active"]
+                if fresh and not has_body:
+                    continue
+                if fresh and not fact and decision.status == "changed":
+                    # Preserve the ordinary single-observation path, e.g.
+                    # a newly listed stable GitHub repository.
+                    continue
+                if fresh:
+                    occurrence = int(previous["occurrence"] if previous else 0) + 1
+                    signal_id = "material_" + _sha(f"{source_id}|{key}|{occurrence}", 32)
+                    first_seen, observations, ready_before = observed_at, 1, False
+                else:
+                    occurrence = previous["occurrence"]
+                    signal_id = previous["signal_id"]
+                    first_seen = previous["first_observed_at"]
+                    ready_before = bool(previous["ready"])
+                    observations = previous["observations"]
+                    if previous["last_run_id"] != run_id and (has_body or decision.status == "changed"):
+                        observations = min(2, observations + 1)
+                ready = ready_before or bool(fact) or observations >= 2
+                self.db.execute(
+                    """INSERT INTO material_signal_routes(
+                         source_id,item_key,occurrence,active,signal_id,first_observed_at,last_run_id,observations,ready
+                       ) VALUES(?,?,?,1,?,?,?,?,?)
+                       ON CONFLICT(source_id,item_key) DO UPDATE SET
+                         occurrence=excluded.occurrence,active=1,signal_id=excluded.signal_id,
+                         first_observed_at=excluded.first_observed_at,last_run_id=excluded.last_run_id,
+                         observations=excluded.observations,ready=excluded.ready""",
+                    (source_id, key, occurrence, signal_id, first_seen, run_id, observations, int(ready)),
+                )
+                signal = {
+                    "signal_id": signal_id, "action": action, "item": item,
+                    "first_observed_at": first_seen, "observations": observations, "fact": fact,
+                }
+                if ready:
+                    decision.routed_material_items.append(signal)
+                    if not ready_before:
+                        decision.material_signals.append(signal)
+                else:
+                    decision.material_candidates.append(signal)
+        if has_body and close_missing:
+            self.db.executemany(
+                "UPDATE material_signal_routes SET active=0 WHERE source_id=? AND item_key=?",
+                [
+                    (source_id, row["item_key"])
+                    for row in self.db.execute(
+                        "SELECT item_key FROM material_signal_routes WHERE source_id=? AND active=1",
+                        (source_id,),
+                    )
+                    if row["item_key"] not in seen
+                ],
+            )
+
     def observe(
         self,
         run_id: str,
@@ -2782,6 +3199,8 @@ class LightTracker:
         record_timing("transport_health_gate", health_started)
         quality_payload: dict[str, Any] = {}
         career_route_comparable = False
+        material_route_comparable = False
+        material_close_missing = False
         extractor_version = old.extractor_version if old else None
 
         quarantined_candidate: FeatureSnapshot | None = None
@@ -2863,6 +3282,11 @@ class LightTracker:
                 # extractor migrations, where a stale candidate can now be
                 # recognized as noise without downloading the same body again.
                 decision = compare_snapshots(old, candidate)
+                material_route_comparable = (
+                    stored_quality.get("usable") is True
+                    and stored_quality.get("binding", {}).get("status") == "verified"
+                    and decision.status in {"changed", "ambiguous"}
+                )
                 decision.quality_score = float(
                     stored_quality.get("score")
                     or stored_decision.quality_score
@@ -2887,6 +3311,10 @@ class LightTracker:
                         source["kind"],
                         decision,
                         observation.observed_at,
+                        allow_new=False,
+                    )
+                    self._route_actionable_academic_signals(
+                        source_id, source["kind"], decision, observation.observed_at,
                         allow_new=False,
                     )
 
@@ -3308,10 +3736,23 @@ class LightTracker:
                         and snapshot.extractor_version == "semantic-manifest-v4"
                     )
                 )
-                if old and (
-                    legacy_incompatible
-                    or old.retrieval_mode != snapshot.retrieval_mode
-                ):
+                route_changed = bool(old and old.retrieval_mode != snapshot.retrieval_mode)
+                # These routes carry complete static HTML through the same
+                # extractor. Transport changing from a public page to its
+                # registered HTML mirror is not evidence that its new facts
+                # should become an unreported baseline. Partial API/search
+                # projections retain their separate migration safety boundary.
+                comparable_html_route = bool(
+                    old
+                    and source["kind"] == "homepage"
+                    and old.retrieval_mode in {
+                        "direct", "alternate_raw_html", "alternate_public_url", "meta_refresh",
+                    }
+                    and snapshot.retrieval_mode in {
+                        "direct", "alternate_raw_html", "alternate_public_url", "meta_refresh",
+                    }
+                )
+                if old and (legacy_incompatible or route_changed and not comparable_html_route):
                     decision = ChangeDecision(
                         "baseline",
                         0.0,
@@ -3319,9 +3760,13 @@ class LightTracker:
                     )
                 else:
                     decision = compare_snapshots(old, snapshot)
+                    if route_changed:
+                        decision.summary += "；公开 HTML 读取路由切换，保留原基线比较具体变化"
                 decision.quality_score = quality_score
                 decision.quality_reasons = quality_reasons
                 career_route_comparable = decision.status in {"baseline", "unchanged", "noise", "changed"}
+                material_route_comparable = decision.status in {"unchanged", "noise", "changed", "ambiguous"}
+                material_close_missing = material_route_comparable and decision.status != "ambiguous"
                 record_timing("snapshot_diff", diff_started)
 
                 transition_started = perf_counter()
@@ -3494,6 +3939,22 @@ class LightTracker:
                 observation.observed_at,
                 allow_new=observation.body is not None,
             )
+            self._route_actionable_academic_signals(
+                source_id, source["kind"], decision, observation.observed_at,
+                allow_new=observation.body is not None,
+            )
+        if (
+            authoritative_run and material_route_comparable and decision.health_status == "healthy"
+            and (
+                observation.body is None
+                or decision.quality_usable is True
+                and quality_payload.get("binding", {}).get("status") == "verified"
+            )
+        ):
+            self._route_material_items(
+                source_id, source["kind"], decision, observation.observed_at, run_id,
+                has_body=observation.body is not None, close_missing=material_close_missing,
+            )
         persist_started = perf_counter()
         failed_health = decision.health_status != "healthy"
         failure_count = (
@@ -3522,12 +3983,19 @@ class LightTracker:
         )
 
         observation_id = f"obs_{_sha(f'{run_id}|{source_id}|{observation.observed_at}', 20)}"
+        if observation.route_attempts:
+            quality_payload["route_attempts"] = observation.route_attempts
         delta = {
             "additions": decision.additions,
             "removals": decision.removals,
             "modifications": decision.modifications,
             "actionable_signals": decision.actionable_signals,
             "routed_career_items": decision.routed_career_items,
+            "academic_signals": decision.academic_signals,
+            "routed_academic_items": decision.routed_academic_items,
+            "material_signals": decision.material_signals,
+            "routed_material_items": decision.routed_material_items,
+            "material_candidates": decision.material_candidates,
         }
         self.db.execute(
             """INSERT OR REPLACE INTO observations(

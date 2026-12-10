@@ -18,11 +18,15 @@ from pathlib import Path
 from typing import Any
 
 from people_intel.light_tracker import (
+    FeatureSnapshot,
     FetchObservation,
     LightTracker,
+    assess_identity_binding,
     assess_snapshot,
     dossier_records,
     extract_snapshot,
+    health_status,
+    homepage_response_fingerprint,
     utc_now,
 )
 
@@ -190,74 +194,10 @@ def _homepage_response_fingerprint(
     body: object,
     headers: object = None,
 ) -> str | None:
-    """Classify a bounded public response without solving access challenges."""
-
-    prefix = _body_prefix(body).decode("utf-8", errors="replace").casefold()
-    server = _header_value(headers, "Server").casefold()
-    cf_mitigated = _header_value(headers, "CF-Mitigated").casefold()
-    generator = _header_value(headers, "X-Generator").casefold()
-    final = (final_url or "").casefold()
-
-    if cf_mitigated == "challenge" or (
-        "challenges.cloudflare.com" in prefix
-        and ("just a moment" in prefix or "_cf_chl" in prefix)
-    ):
-        return "cloudflare_challenge"
-    if "cloudflare" in server and any(
-        marker in prefix
-        for marker in (
-            "sorry, you have been blocked",
-            "cf-error-details",
-            "attention required! | cloudflare",
-        )
-    ):
-        return "cloudflare_block"
-    if "errors.edgesuite.net" in prefix or (
-        "access denied" in prefix and "reference #18" in prefix
-    ):
-        return "akamai_access_denied"
-    if (
-        "captcha" in prefix
-        and "challenge" in prefix
-        and any(
-            marker in prefix
-            for marker in (
-                "window.requestid",
-                "verify you are human",
-                "security verification",
-                "captcha-delivery.com",
-            )
-        )
-    ):
-        return "captcha_challenge"
-    if any(
-        marker in prefix
-        for marker in (
-            "enable javascript and cookies to continue",
-            "security verification",
-            "checking if the site connection is secure",
-        )
-    ):
-        return "browser_verification"
-    if (
-        status_code == 403
-        and (
-            "drupal" in generator
-            or "/system/403" in final
-            or ("access denied" in prefix and "drupal" in prefix)
-        )
-    ):
-        return "origin_access_denied"
-    if "lander_system" in prefix or "parking-lander" in prefix:
-        return "parking_page"
-    if len(prefix) < 2_000 and re.search(
-        r"window\.location(?:\.href)?\s*=|location\.replace\s*\(",
-        prefix,
-    ):
-        return "client_redirect_stub"
-    if status_code in {401, 403}:
-        return f"http_{status_code}_access_denied"
-    return None
+    """Use the same contextual access predicate as the observation health gate."""
+    return homepage_response_fingerprint(
+        status_code=status_code, final_url=final_url, body=body, headers=headers,
+    )
 
 
 def _http_error_diagnostic(
@@ -1309,8 +1249,8 @@ def _fetch_registered_alternate(
     )
     if observation.body is None or not 200 <= observation.status_code < 300:
         return observation
-    if _observation_fingerprint(observation):
-        return None
+    if fingerprint := _observation_fingerprint(observation):
+        return _sanitized_access_failure(observation, fingerprint)
     content_type = (observation.content_type or "").casefold()
     raw_route = route == "raw_html" or (
         (urllib.parse.urlsplit(url).hostname or "").casefold()
@@ -1337,34 +1277,112 @@ def _fetch_alternate_routes(
     *,
     site_url: str,
     headers: dict[str, str],
+    source: dict[str, object] | None = None,
+    attempts: list[dict[str, Any]] | None = None,
+    rate_limited_hosts: set[str] | None = None,
 ) -> FetchObservation | None:
+    # Registered order is explicit priority. A 200 shell or another person's
+    # page must not prevent a later, usable registered route from being read.
+    context = source or {"kind": "homepage", "url": site_url}
+    attempts = [] if attempts is None else attempts
+    rate_limited_hosts = set() if rate_limited_hosts is None else rate_limited_hosts
     for route, url in _alternate_route_specs(config):
+        label = f"registered_{route}"
+        host = _route_host(url)
+        if host in rate_limited_hosts:
+            attempts.append({"route": label, "http_status": None, "outcome": "same_host_rate_limited"})
+            continue
         observation = _fetch_registered_alternate(
             route,
             url,
             site_url=site_url,
             headers=headers,
         )
-        if (
-            observation is not None
-            and observation.body is not None
-            and 200 <= observation.status_code < 300
-        ):
+        usable = observation is not None and _route_observation_is_usable(observation, context, alternate=True)
+        attempts.append(_homepage_route_attempt(label, observation, usable=usable))
+        if observation is not None and observation.status_code == 429:
+            rate_limited_hosts.update((host, _route_host(observation.final_url)))
+        if usable:
             return observation
     return None
 
 
-def _homepage_body_is_low_quality(observation: FetchObservation) -> bool:
-    """Recognize a successful HTTP response that is only a SPA/title shell."""
+def _route_host(url: str | None) -> str:
+    return (urllib.parse.urlsplit(url or "").hostname or "").casefold()
 
-    if observation.body is None or not 200 <= observation.status_code < 300:
+
+def _homepage_route_attempt(
+    route: str, observation: FetchObservation | None, *, usable: bool = True,
+) -> dict[str, Any]:
+    if observation is None:
+        return {"route": route, "http_status": None, "outcome": "unusable_content"}
+    health, _ = health_status(observation, "homepage")
+    code = observation.status_code
+    if health != "healthy":
+        outcome = health
+    elif code == 304:
+        outcome = "not_modified"
+    elif not usable or observation.body is None:
+        outcome = "unusable_content"
+    else:
+        outcome = "read"
+    return {"route": route, "http_status": code, "outcome": outcome}
+
+
+def _route_observation_is_usable(
+    observation: FetchObservation,
+    source: dict[str, object],
+    *,
+    alternate: bool = False,
+) -> bool:
+    """Validate a route before choosing it; the tracker validates it again.
+
+    Alternate URLs require name evidence in their actual content. The original
+    roster URL's person-shaped slug alone cannot establish a mirror's identity.
+    No preference is learned here: fetching is also used by acceptance runs.
+    """
+    kind = str(source.get("kind") or "homepage")
+    if (
+        observation.body is None
+        or not 200 <= observation.status_code < 300
+        or health_status(observation, kind)[0] != "healthy"
+    ):
         return False
     try:
-        snapshot = extract_snapshot("homepage", observation.body)
-        _, _, usable = assess_snapshot(snapshot)
-    except (TypeError, ValueError, UnicodeError, json.JSONDecodeError):
-        return True
-    return not usable
+        snapshot = extract_snapshot(kind, observation.body, content_type=observation.content_type)
+        previous_json = source.get("snapshot_json")
+        previous = FeatureSnapshot.from_json(previous_json) if isinstance(previous_json, str) and previous_json else None
+        aliases = source.get("aliases")
+        if not isinstance(aliases, list):
+            aliases = json.loads(str(source.get("aliases_json") or "[]"))
+        names = [str(source["canonical_name"])] if source.get("canonical_name") else []
+        names.extend(str(value) for value in aliases)
+        profile = source.get("profile")
+        if not isinstance(profile, dict):
+            profile = json.loads(str(source.get("profile_json") or "{}"))
+        scoped = (profile.get("source_identity_names") or {}).get(str(source.get("external_id") or ""), [])
+        if isinstance(scoped, str):
+            scoped = [scoped]
+        curated = bool(profile.get("registry_person_id")) and not alternate
+        identity = assess_identity_binding(
+            snapshot,
+            expected_names=names,
+            source_scoped_names=scoped,
+            expected_url=str(source.get("url") or ""),
+            curated_binding=curated,
+        )
+        _, _, usable = assess_snapshot(
+            snapshot,
+            previous,
+            expected_names=names,
+            source_scoped_names=scoped,
+            expected_url=str(source.get("url") or ""),
+            curated_binding=curated,
+            identity_assessment=identity,
+        )
+    except (TypeError, ValueError, KeyError, AttributeError, UnicodeError, json.JSONDecodeError):
+        return False
+    return usable and (not names or identity.status == "verified")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1399,6 +1417,14 @@ def parser() -> argparse.ArgumentParser:
 
 def _fetch(source: dict[str, object]) -> FetchObservation:
     url = str(source["url"])
+    homepage = source.get("kind") == "homepage"
+    route_attempts: list[dict[str, Any]] = []
+
+    def receipt(observation: FetchObservation) -> FetchObservation:
+        if homepage:
+            observation.route_attempts = route_attempts
+        return observation
+
     if _safe_registered_url(url) is None:
         return FetchObservation(
             body=None,
@@ -1449,14 +1475,22 @@ def _fetch(source: dict[str, object]) -> FetchObservation:
         "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
     }
     request_url = _scholar_tracking_url(url) if source.get("kind") == "scholar" else url
-    force_full_fetch = bool(source.get("_force_full_fetch"))
+    config = _retrieval_config(source)
+    alternate_specs = _alternate_route_specs(config)
+    multiple_representations = homepage and bool(
+        alternate_specs or config.get("follow_meta_refresh") or config.get("preferred_route")
+    )
+    # The legacy source lock stores one validator pair, without the URL that
+    # produced it. A mirror's validator cannot authenticate the main origin.
+    force_full_fetch = bool(source.get("_force_full_fetch")) or multiple_representations
     if source.get("etag") and not force_full_fetch:
         headers["If-None-Match"] = str(source["etag"])
     if source.get("last_modified") and not force_full_fetch:
         headers["If-Modified-Since"] = str(source["last_modified"])
-    config = _retrieval_config(source)
     if config.get("preferred_route") == "westlake_faculty_inline":
-        return _westlake_faculty_inline_projection(url, headers=headers)
+        projected = _westlake_faculty_inline_projection(url, headers=headers)
+        route_attempts.append(_homepage_route_attempt("westlake_faculty_inline", projected))
+        return receipt(projected)
     if config.get("preferred_route") == "wordpress_rest":
         endpoint = str(
             config.get("wordpress_endpoint")
@@ -1474,11 +1508,21 @@ def _fetch(source: dict[str, object]) -> FetchObservation:
             site_name=str(config.get("site_name") or source.get("canonical_name") or url),
             headers={"User-Agent": headers["User-Agent"], "Accept": "application/json"},
         )
+        route_attempts.append(_homepage_route_attempt("wordpress_rest", projected))
         if projected.body is not None:
-            return projected
+            return receipt(projected)
 
     direct = _http_fetch(request_url, headers=headers)
+    unbound_not_modified = multiple_representations and direct.status_code == 304
+    if unbound_not_modified:
+        # An unrequested 304 has no same-route validator to tie it to a body.
+        route_attempts.append({"route": "direct", "http_status": 304, "outcome": "unbound_not_modified"})
+        direct = FetchObservation(
+            body=None, status_code=0, final_url=direct.final_url,
+            error="homepage returned an unconditional 304; previous baseline preserved",
+        )
     direct_fingerprint = _observation_fingerprint(direct)
+    meta_refreshed = False
     if (
         direct.body is not None
         and direct_fingerprint is None
@@ -1496,36 +1540,44 @@ def _fetch(source: dict[str, object]) -> FetchObservation:
             registered_target = _safe_registered_url(target)
             if registered_target:
                 followed = _http_fetch(registered_target, headers=headers)
+                meta_refreshed = True
+                route_attempts.append(_homepage_route_attempt("direct", direct, usable=False))
+                route_attempts.append(_homepage_route_attempt("meta_refresh", followed))
                 if followed.body is not None:
                     followed.retrieval_mode = "meta_refresh"
                     direct = followed
                     direct_fingerprint = _observation_fingerprint(direct)
             else:
                 direct.retrieval_mode = "meta_refresh_rejected"
-    alternate_specs = _alternate_route_specs(config)
     low_quality_shell = (
-        source.get("kind") == "homepage"
+        homepage
         and bool(alternate_specs)
         and direct_fingerprint is None
-        and _homepage_body_is_low_quality(direct)
+        and not _route_observation_is_usable(direct, source)
     )
+    if homepage and not meta_refreshed and not unbound_not_modified:
+        route_attempts.append(_homepage_route_attempt("direct", direct, usable=not low_quality_shell))
     if direct.status_code == 304 or (
         direct.body is not None
         and direct_fingerprint is None
         and not low_quality_shell
     ):
-        return direct
+        return receipt(direct)
 
     fallback = _fetch_alternate_routes(
         config,
         site_url=url,
         headers=headers,
+        source=source,
+        attempts=route_attempts,
+        rate_limited_hosts={_route_host(request_url), _route_host(direct.final_url)}
+        if direct.status_code == 429 else None,
     )
     if fallback is not None:
-        return fallback
+        return receipt(fallback)
     if direct_fingerprint is not None and direct.body is not None:
-        return _sanitized_access_failure(direct, direct_fingerprint)
-    return direct
+        return receipt(_sanitized_access_failure(direct, direct_fingerprint))
+    return receipt(direct)
 
 
 def main() -> None:
@@ -1558,10 +1610,21 @@ def main() -> None:
                 for source in person["sources"]:
                     if int(source.get("tracking_enabled", 1)) != 1:
                         continue
+                    manifest = tracker.db.execute(
+                        "SELECT snapshot_json FROM sources WHERE source_id=?",
+                        (source["source_id"],),
+                    ).fetchone()
+                    fetch_source = {
+                        **source,
+                        "canonical_name": person["canonical_name"],
+                        "aliases": person["aliases"],
+                        "profile": person["profile"],
+                        "snapshot_json": manifest["snapshot_json"] if manifest else None,
+                    }
                     tracker.observe(
                         run_id,
                         source["source_id"],
-                        _fetch(source),
+                        _fetch(fetch_source),
                     )
             tracker.complete_run(run_id)
             active_run_id = None

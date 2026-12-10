@@ -23,7 +23,7 @@ from urllib.parse import parse_qsl, urlparse
 from people_intel.light_cli import _public_urlopen
 
 from . import __version__
-from . import debug_status
+from . import debug_status, grokbot_acceptance, grokbot_delivery_check, operations
 from .config import (
     QUESTIONNAIRE,
     ConfigError,
@@ -51,12 +51,17 @@ from .master import (
     sync_visible_master,
     visible_records,
 )
-from .reporting import markdown_http_url, materialize_window_events, write_agent_review_bundle
+from .reporting import (
+    markdown_http_url,
+    materialize_window_events,
+    resolve_report_window,
+    write_agent_review_bundle,
+)
 from .career_discovery import apply_weekly_career_search, prepare_weekly_career_search
 from .digest_editor import apply_editorial_review
 from .recovery import recovery_due
 from .sandbox import algorithm_e2e, feishu_e2e
-from .scheduler import openclaw_cron_plan, refresh_existing_openclaw
+from .scheduler import grokbot_handoff, grokbot_tick_lock, openclaw_cron_plan, refresh_existing_openclaw
 from .state import PortableState, stable_hash
 from .tracking import (
     apply_agent_review_results,
@@ -1551,10 +1556,14 @@ def _lark(executable: str | None, *, strict: bool = True) -> LarkCli | None:
 
 
 def _runtime_mode(config: dict[str, Any] | None) -> str:
-    requested = str(((config or {}).get("runtime") or {}).get("mode") or "auto")
-    if requested in {"openclaw", "claude_lark_cli"}:
-        return requested
     preserved = os.environ.get("PEOPLE_TRACKING_FEISHU_UPGRADE_RUNTIME")
+    # A Grokbot launcher explicitly adopted by the installer may reuse a legacy
+    # config byte for byte. This binding is scoped to that launcher.
+    if preserved == "grokbot":
+        return preserved
+    requested = str(((config or {}).get("runtime") or {}).get("mode") or "auto")
+    if requested in {"openclaw", "claude_lark_cli", "grokbot"}:
+        return requested
     if config is not None and preserved in {"openclaw", "claude_lark_cli"}:
         return preserved
     if shutil.which("openclaw") or Path("~/.openclaw").expanduser().exists():
@@ -1575,6 +1584,7 @@ def _public_auth(status: dict[str, Any]) -> dict[str, Any]:
 
 def command_doctor(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
     config = load_config(paths, required=False)
+    mode = _runtime_mode(config)
     executable = args.lark_cli or shutil.which("lark-cli")
     lark_report: dict[str, Any] = {
         "executable": executable,
@@ -1582,7 +1592,7 @@ def command_doctor(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, A
         "available": False,
         "version_matches": False,
     }
-    if executable:
+    if executable and mode != "grokbot":
         try:
             cli = LarkCli(executable)
             version = cli.version()
@@ -1613,7 +1623,7 @@ def command_doctor(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, A
         "node": _tool_version("node", ["--version"]),
         "openclaw": _tool_version("openclaw", ["--version"]),
         "claude": _tool_version("claude", ["--version"]),
-        "runtime_mode": _runtime_mode(config),
+        "runtime_mode": mode,
         "lark_cli": lark_report,
         "configuration": {
             "exists": config is not None,
@@ -1733,7 +1743,11 @@ def _install_configured_scheduler(
         or shutil.which("people-tracking-feishu")
         or sys.argv[0]
     ).expanduser().resolve()
-    if _runtime_mode(config) == "openclaw":
+    mode = _runtime_mode(config)
+    if mode == "grokbot":
+        paths = RuntimePaths.discover()
+        return grokbot_handoff(launcher, config_root=paths.config_root, state_root=paths.state_root)
+    if mode == "openclaw":
         return _register_openclaw_scheduler(
             launcher=launcher,
             timezone_name=config["schedule"]["timezone"],
@@ -2922,7 +2936,7 @@ def command_bootstrap(args: argparse.Namespace, paths: RuntimePaths) -> dict[str
     if not args.skip_schedule and not progress.get("scheduler_registered"):
         scheduler = _install_configured_scheduler(config, args)
         progress["scheduler"] = scheduler
-        progress["scheduler_registered"] = True
+        progress["scheduler_registered"] = runtime_mode == "openclaw"
     elif args.skip_schedule:
         progress["scheduler"] = {
             "status": "not_registered",
@@ -2934,6 +2948,22 @@ def command_bootstrap(args: argparse.Namespace, paths: RuntimePaths) -> dict[str
         final_state = state.status()
     finally:
         state.close()
+    if runtime_mode == "grokbot" and not args.skip_schedule:
+        scheduler_next = "connect the existing Grokbot Routine to the fixed launcher and verify a natural trigger"
+    elif args.skip_schedule:
+        scheduler_next = (
+            "no unattended schedule is active; failed sources retry automatically "
+            "during each manual Skill invocation and stay in the developer report"
+            if progress.get("baseline_degraded")
+            else "no unattended schedule is active; invoke the Skill interactively for future scans and digests"
+        )
+    else:
+        scheduler_next = (
+            "isolated OpenClaw host-Agent automation is active; healthy changes remain "
+            "reportable while failed sources retry and appear only in the developer report"
+            if progress.get("baseline_degraded")
+            else "isolated OpenClaw host-Agent automation is active; future turns run scans, reviews, and dated digests"
+        )
     progress.update({"status": "ready", "completed_at": utc_now(), "updated_at": utc_now()})
     _set_bootstrap_state(paths, progress)
     return {
@@ -2944,21 +2974,7 @@ def command_bootstrap(args: argparse.Namespace, paths: RuntimePaths) -> dict[str
         "baseline_degraded": bool(progress.get("baseline_degraded")),
         "scheduler": progress.get("scheduler"),
         "pending_manual_intake": final_state["counts"]["open_intake_issues"],
-        "next": (
-            (
-                "no unattended schedule is active; failed sources retry automatically "
-                "during each manual Skill invocation and stay in the developer report"
-                if progress.get("baseline_degraded")
-                else "no unattended schedule is active; invoke the Skill interactively for future scans and digests"
-            )
-            if args.skip_schedule
-            else (
-                "isolated OpenClaw host-Agent automation is active; healthy changes remain "
-                "reportable while failed sources retry and appear only in the developer report"
-                if progress.get("baseline_degraded")
-                else "isolated OpenClaw host-Agent automation is active; future turns run scans, reviews, and dated digests"
-            )
-        ),
+        "next": scheduler_next,
     }
 
 
@@ -2980,6 +2996,17 @@ def command_scan(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any
                 getattr(args, "homepage_backoff_seconds", 1.0)
             ),
         )
+    finally:
+        state.close()
+
+
+def command_control_scan(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
+    from .tracking import scan_control_source
+
+    config = load_config(paths)
+    state = PortableState(paths.database)
+    try:
+        return scan_control_source(state, paths, config, source_id=args.source_id)
     finally:
         state.close()
 
@@ -3120,12 +3147,46 @@ def command_review_apply(args: argparse.Namespace, paths: RuntimePaths) -> dict[
 def command_career_search_apply(
     args: argparse.Namespace, paths: RuntimePaths
 ) -> dict[str, Any]:
-    if load_config(paths).get("state") != "enabled":
+    config = load_config(paths)
+    if config.get("state") != "enabled":
         raise ValueError("career search requires enabled tracking")
     payload = _json_file(args.input)
     state = PortableState(paths.database)
     try:
-        return apply_weekly_career_search(state, payload)
+        grokbot = _runtime_mode(config) == "grokbot"
+        result = apply_weekly_career_search(
+            state, payload, timezone_name=config["schedule"]["timezone"],
+            require_provider_receipts=grokbot,
+        )
+        if grokbot:
+            _append_grokbot_operations(paths, state, config, result, command="career-search-apply")
+        return result
+    finally:
+        state.close()
+
+
+def command_review_supplement(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
+    from .reporting import apply_review_supplement
+
+    config = load_config(paths)
+    if config.get("state") != "enabled":
+        raise ValueError("review supplement requires an enabled runtime")
+    state = PortableState(paths.database)
+    try:
+        return apply_review_supplement(state, _json_file(args.input))
+    finally:
+        state.close()
+
+
+def command_conference_watch_apply(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
+    from .conference_watch import apply_watch
+
+    config = load_config(paths)
+    if config.get("state") != "enabled":
+        raise ValueError("conference watch requires an enabled runtime")
+    state = PortableState(paths.database)
+    try:
+        return apply_watch(state, config, _json_file(args.input), now=datetime.now(timezone.utc))
     finally:
         state.close()
 
@@ -3163,8 +3224,14 @@ def command_validation_profile(
         return advance_profile(args.root, scenario=args.scenario)
     if action == "tick":
         return tick_profile(args.root, evidence_source=args.evidence_source)
+    if action == "reconcile":
+        from .validation_profile import reconcile_profile
+        return reconcile_profile(args.root)
     if action == "check":
-        return evaluate_profile(args.root, evidence_source=args.evidence_source)
+        require_transport = getattr(args, "require_transport", False)
+        if require_transport and args.evidence_source != "remote":
+            raise ValueError("transport reconciliation requires remote evidence")
+        return evaluate_profile(args.root, evidence_source=args.evidence_source, require_transport=require_transport)
     if action == "registration":
         return export_registration(args.root)
     if action == "bind-origin":
@@ -3177,6 +3244,9 @@ def command_validation_profile(
         return record_publication_receipt(args.root, _json_file(args.input))
     if action == "import-observations":
         return import_remote_observations(args.root, _json_file(args.input))
+    if action == "import-transports":
+        from .validation_profile import import_remote_transports
+        return import_remote_transports(args.root, _json_file(args.input))
     if action == "smoke":
         return run_local_http_smoke(args.root, subject_name=args.subject_name)
     raise ValueError("unknown controlled-profile action")
@@ -3701,23 +3771,25 @@ def command_upgrade_resume(args: argparse.Namespace, paths: RuntimePaths) -> dic
     if config.get("state") != "enabled":
         return {"status": "existing_configuration_inactive", "user_configuration_required": False,
                 "actions": []}
+    mode = _runtime_mode(config)
     state = PortableState(paths.database)
     try:
         now = datetime.now(timezone.utc)
-        settings = state.get_meta(debug_status.SETTINGS, {})
-        state.set_meta(debug_status.SETTINGS, {**settings, "enabled": True, "use_existing_outputs": True})
-        pending = debug_status.prepare(state, config, now=now) or {}
+        pending = {}
+        if mode != "grokbot":
+            settings = state.get_meta(debug_status.SETTINGS, {})
+            state.set_meta(debug_status.SETTINGS, {**settings, "enabled": True, "use_existing_outputs": True})
+            pending = debug_status.prepare(state, config, now=now) or {}
         report = debug_status.status(state, now=now, timezone_name=config["schedule"]["timezone"])
     finally:
         state.close()
-    mode = _runtime_mode(config)
-    job = (
-        refresh_existing_openclaw(
-            Path(args.launcher or "~/.local/bin/people-tracking-feishu").expanduser(),
-            config_root=paths.config_root, state_root=paths.state_root,
-        )
-        if mode == "openclaw" else {"status": "existing_interactive_mode"}
-    )
+    launcher = Path(args.launcher or "~/.local/bin/people-tracking-feishu").expanduser()
+    if mode == "grokbot":
+        job = grokbot_handoff(launcher, config_root=paths.config_root, state_root=paths.state_root)
+    elif mode == "openclaw":
+        job = refresh_existing_openclaw(launcher, config_root=paths.config_root, state_root=paths.state_root)
+    else:
+        job = {"status": "existing_interactive_mode"}
     return {
         "status": "existing_configuration_resumed", "runtime_mode": mode,
         "user_configuration_required": False, "scheduler": job, "control_debug": pending,
@@ -3729,8 +3801,11 @@ def command_upgrade_resume(args: argparse.Namespace, paths: RuntimePaths) -> dic
 
 def command_schedule_tick(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
     config = load_config(paths)
+    mode = _runtime_mode(config)
+    if mode == "grokbot":
+        return _run_grokbot_tick(args, paths, config)
     result = _run_schedule_tick(args, paths, config)
-    if result.get("skipped") or _runtime_mode(config) != "openclaw":
+    if result.get("skipped") or mode != "openclaw":
         return result
     try:
         state = PortableState(paths.database)
@@ -3748,10 +3823,73 @@ def command_schedule_tick(args: argparse.Namespace, paths: RuntimePaths) -> dict
     return result
 
 
+def _run_grokbot_tick(args: argparse.Namespace, paths: RuntimePaths, config: dict) -> dict[str, Any]:
+    refs = {
+        "task_id": getattr(args, "grokbot_task_id", None),
+        "run_id": getattr(args, "grokbot_run_id", None),
+        "trigger": getattr(args, "grokbot_trigger", None),
+    }
+    if any(value is not None for value in refs.values()) and not all(
+        isinstance(value, str) and 0 < len(value) <= 200 and value.isprintable() and value.strip() == value
+        for value in refs.values()
+    ):
+        raise ValueError("Grokbot tick evidence requires task ID, run ID, and trigger together")
+    host = {
+        **refs,
+        "runtime_mode": "grokbot",
+        "provenance": "host_attestation" if refs["run_id"] else "missing_host_evidence",
+        "started_at": utc_now(),
+    }
+    with grokbot_tick_lock(paths.state_root) as acquired:
+        if not acquired:
+            return {
+                "skipped": True, "status": "grokbot_tick_already_running",
+                "public_delivery_blocked": True, "grokbot_host": host, "actions": [],
+            }
+        result = _run_schedule_tick(args, paths, config)
+        result["grokbot_host"] = host
+        if result.get("skipped"):
+            return result
+        try:
+            state = PortableState(paths.database)
+            try:
+                state.set_meta("last_grokbot_tick", {**host, "finished_at": utc_now()})
+                if refs["trigger"] == "scheduled":
+                    operations.heartbeat(paths.state_root)
+                _append_grokbot_operations(paths, state, config, result)
+            finally:
+                state.close()
+        except Exception as exc:
+            result["operations"] = {"status": "error", "error_type": type(exc).__name__}
+        return result
+
+
+def _append_grokbot_operations(
+    paths: RuntimePaths, state: PortableState, config: dict, result: dict, *, command: str | None = None
+) -> None:
+    try:
+        settings = state.get_meta(debug_status.SETTINGS, {})
+        try:
+            developer_target = debug_status.recipient(config, settings)
+        except ValueError:
+            developer_target = None
+        outcome = {"command": command, "ok": True, "data": result} if command else result
+        feedback = operations.observe_tick(
+            paths.state_root, outcome, developer_target=developer_target,
+            public_target=_audience_output_config(config, "public").get("message"),
+        )
+        result["operations"] = {key: value for key, value in feedback.items() if key != "actions"}
+        if feedback.get("actions"):
+            result.setdefault("actions", []).extend(feedback["actions"])
+    except Exception as exc:
+        result["operations"] = {"status": "error", "error_type": type(exc).__name__}
+
+
 def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: dict) -> dict[str, Any]:
     if config.get("state") != "enabled":
         return {"skipped": True, "reason": "configuration is not enabled"}
-    if _runtime_mode(config) != "openclaw":
+    mode = _runtime_mode(config)
+    if mode not in {"openclaw", "grokbot"}:
         state = PortableState(paths.database)
         try:
             run_id = state.begin_run("scheduler_agent_required")
@@ -3775,7 +3913,13 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             "agent_turn_required": True,
             "public_delivery_blocked": True,
             "actions": [],
-            "next": "run the Skill interactively or register an isolated OpenClaw automation",
+            "next": "run the Skill interactively or configure a supported host-Agent routine",
+        }
+    developer_config = config
+    if mode == "grokbot":
+        developer_config = {
+            **config,
+            "outputs": {**config["outputs"], "developer": {"local_markdown": {"enabled": True}}},
         }
     authoritative_master = _authoritative_master(config)
     authoritative_ref = (
@@ -3786,6 +3930,11 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
     now = datetime.now(timezone.utc)
     schedule_state = PortableState(paths.database)
     try:
+        from .conference_watch import accelerated_homepages
+
+        if mode == "grokbot":
+            config = grokbot_acceptance.control_schedule(config, schedule_state)
+        conference_source_ids = accelerated_homepages(schedule_state, config, now=now)
         scan_is_due, last_successful_scan = _scheduled_scan_due(
             schedule_state,
             config["schedule"],
@@ -3797,11 +3946,21 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
         # An empty regular scan must not hide a source that becomes due seconds
         # later. Only fetch-eligible established sources can wake another tick;
         # host blocks, budgets and manual-attention entries remain deferred.
-        scan_is_due = (
+        normal_scan_due = (
             scan_is_due
+            or bool(conference_source_ids)
             or has_due_source_work(schedule_state, config, now=now)
             or recovery_due(schedule_state, now=now)
         )
+        control_due = False
+        control_schedule_error = None
+        if (config["schedule"].get("control_page") or {}).get("enabled"):
+            from .tracking import control_source_due
+            try:
+                control_due = control_source_due(schedule_state, config, now=now)
+            except ValueError as exc:
+                control_schedule_error = {"error_type": type(exc).__name__, "message": str(exc)[:800]}
+        scan_is_due = normal_scan_due or control_due
         pending_source_bridge = schedule_state.get_meta("bridge_request:source_sync")
         pending_master_bridge = schedule_state.get_meta("bridge_request:master_sync")
         roster_checkpoint = schedule_state.get_meta("scheduler_roster_checkpoint")
@@ -3823,6 +3982,8 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
         and pending_master_bridge.get("status") == "pending"
     )
     actions: list[dict[str, Any]] = []
+    if control_schedule_error:
+        actions.append({"operation": "scan_control_homepage", "audience": "developer", "error": control_schedule_error})
     changed_source_ids: list[str] = []
     roster_sync_error: dict[str, str] | None = None
     roster_bridge_waiting = bridge_already_pending
@@ -4025,13 +4186,26 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             }
         validation_failed = False
         scan_error: dict[str, str] | None = None
-        if scan_is_due:
+        if control_due and not (roster_bridge_waiting or master_bridge_waiting):
+            from .tracking import control_source_due, scan_control_source
+            control_source_id = config["schedule"]["control_page"]["source_id"]
+            try:
+                if control_source_due(state, config, now=now):
+                    control_result = scan_control_source(state, paths, config, source_id=control_source_id)
+                    changed_source_ids = [source_id for source_id in changed_source_ids if source_id != control_source_id]
+                    actions.append({"operation": "scan_control_homepage", "audience": "developer", "result": control_result})
+            except Exception as exc:
+                actions.append({
+                    "operation": "scan_control_homepage", "audience": "developer",
+                    "error": {"error_type": type(exc).__name__, "message": str(exc)[:800]},
+                })
+        if normal_scan_due:
             try:
                 result = scan_due(
                     state,
                     paths,
                     config,
-                    source_ids=changed_source_ids,
+                    source_ids=[*changed_source_ids, *conference_source_ids],
                 )
                 actions.append({"operation": "scan_due_only", "result": result})
                 validation_failed = not result.get("validation", {}).get(
@@ -4055,7 +4229,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 validation_failed = True
                 actions.append({"operation": "scan_due_only", "error": scan_error})
 
-        if scan_is_due and not validation_failed:
+        if normal_scan_due and not validation_failed:
             try:
                 master_sync = _sync_or_queue_visible_master(
                     state,
@@ -4093,6 +4267,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
         reviews_waiting = False
         delivery_waiting = False
         search_waiting = False
+        weekly_waiting_for_career_search = False
         career_search_progress = None
         if not (validation_failed or roster_bridge_waiting or master_bridge_waiting):
             through = datetime.now(timezone.utc)
@@ -4101,17 +4276,24 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 state,
                 window_start=(now - timedelta(days=15)).isoformat(),
                 window_end=through.isoformat(),
-                career_only=True,
+                expedited_only=True,
             )
-            if state.db.execute(
-                """SELECT 1 FROM agent_review_requests a
+            expedited = state.db.execute(
+                """SELECT CASE WHEN e.event_id LIKE 'evt_academic_%' THEN 'academic'
+                               WHEN e.event_id LIKE 'evt_material_%' THEN 'material'
+                               ELSE 'career' END AS signal_kind
+                   FROM agent_review_requests a
                    JOIN event_ledger e ON e.event_id=a.event_id
                    WHERE a.status='pending' AND (
                        e.event_id LIKE 'evt_career_%'
+                       OR e.event_id LIKE 'evt_academic_%'
+                       OR e.event_id LIKE 'evt_material_%'
                        OR json_extract(e.payload_json,'$.source_kind')='career_search')
+                   ORDER BY CASE signal_kind WHEN 'career' THEN 0 WHEN 'material' THEN 1 ELSE 2 END
                    LIMIT 1"""
-            ).fetchone():
-                review_path = paths.reports / "scheduled-career-agent-review.json"
+            ).fetchone()
+            if expedited:
+                review_path = paths.reports / "scheduled-expedited-agent-review.json"
                 review_bundle = write_agent_review_bundle(
                     state, review_path, batch_size=int(
                         (config.get("agent_review") or {}).get("batch_size", 100)
@@ -4121,7 +4303,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                     reviews_waiting = True
                     actions.append({
                         "operation": "execution_agent_review",
-                        "kind": "career",
+                        "kind": expedited["signal_kind"],
                         "payload_file": str(review_path),
                         "requests": len(review_bundle["requests"]),
                         "decision_authority": "skill_host_agent",
@@ -4129,16 +4311,35 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                     })
             if not reviews_waiting:
                 schedule = config["schedule"]
+                final_search_target = None
+                search_period_at = now
+                if _digest_due_now("weekly", now, schedule) and (
+                    state.get_meta("scheduler_digest_weekly")
+                    != _scheduler_period("weekly", now, schedule["timezone"])
+                ):
+                    weekly_window = resolve_report_window(
+                        state, audience="public", output_kind="weekly",
+                        timezone_name=schedule["timezone"], at=through,
+                    )
+                    if not state.report(weekly_window.report_key):
+                        final_search_target = through
+                        # A delayed report still belongs to the search period
+                        # associated with its configured weekly delivery day.
+                        search_period_at = _weekly_digest_due_at(now, schedule)
                 discovery = prepare_weekly_career_search(
                     state, at=through, timezone_name=schedule["timezone"],
-                    window_key=_career_search_period(now, schedule),
+                    window_key=_career_search_period(search_period_at, schedule),
+                    finalize_through=final_search_target,
+                    require_provider_receipts=mode == "grokbot",
                 )
                 career_search_progress = {
                     key: discovery[key] for key in (
                         "window_key", "status", "eligible_count", "completed_count",
-                        "pending_count", "next_retry_at",
+                        "pending_count", "next_retry_at", "skipped_count",
+                        "search_target_until", "final_cutoff_at", "coverage_through",
                     )
                 }
+                state.set_meta("last_career_search_progress", career_search_progress)
                 request = discovery.get("request")
                 if request:
                     search_waiting = True
@@ -4152,14 +4353,37 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                         "completed_count": discovery["completed_count"],
                         "next": "Search the assigned people, then run career-search-apply --input FILE",
                     })
+                    if final_search_target is not None and discovery["final_cutoff_at"]:
+                        cutoff = datetime.fromisoformat(discovery["final_cutoff_at"])
+                        # Allow the current host turn to finish before freezing
+                        # the report. An unavailable search cannot hold delivery.
+                        weekly_waiting_for_career_search = (
+                            through - cutoff < _ROSTER_CHECKPOINT_MAX_AGE
+                        )
+        if config.get("conference_watch") and not (
+            validation_failed or roster_bridge_waiting or master_bridge_waiting or reviews_waiting or search_waiting
+        ):
+            from .conference_watch import prepare_watch
+
+            conference_request = prepare_watch(state, config, now=datetime.now(timezone.utc))
+            if conference_request:
+                conference_path = paths.reports / (conference_request["request_id"].replace(":", "-") + ".json")
+                secure_write_json(conference_path, conference_request)
+                actions.append({
+                    "operation": "execution_agent_conference_watch",
+                    "payload_file": str(conference_path),
+                    "next": "Read the exact configured official sources, then apply conference-watch-apply --input FILE",
+                })
         for kind in ("daily", "weekly"):
             if not _digest_due_now(kind, now, config["schedule"]):
                 continue
             prepared_period = _scheduler_period(kind, now, config["schedule"]["timezone"])
             if state.get_meta(f"scheduler_digest_{kind}") == prepared_period:
                 continue
+            if kind == "weekly" and weekly_waiting_for_career_search:
+                continue
             if reviews_waiting and any(
-                action.get("kind") == "career" for action in actions
+                action.get("kind") in {"career", "academic", "material"} for action in actions
             ):
                 # The existing fact-review lease is already exposed above.
                 continue
@@ -4171,7 +4395,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 developer_result = deliver_developer_digest(
                     state,
                     paths,
-                    config,
+                    developer_config,
                     output_kind=kind,
                     apply=True,
                     lark=None,
@@ -4212,7 +4436,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 developer_result = deliver_developer_digest(
                     state,
                     paths,
-                    config,
+                    developer_config,
                     output_kind=kind,
                     apply=True,
                     lark=None,
@@ -4234,7 +4458,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 developer_result = deliver_developer_digest(
                     state,
                     paths,
-                    config,
+                    developer_config,
                     output_kind=kind,
                     apply=True,
                     lark=None,
@@ -4282,7 +4506,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 developer_result = deliver_developer_digest(
                     state,
                     paths,
-                    config,
+                    developer_config,
                     output_kind=kind,
                     apply=True,
                     lark=cli,
@@ -4306,7 +4530,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 state, paths, config, output_kind=kind, apply=True, lark=cli
             )
             developer_result = deliver_developer_digest(
-                state, paths, config, output_kind=kind, apply=True, lark=cli
+                state, paths, developer_config, output_kind=kind, apply=True, lark=cli
             )
             actions.append(
                 {
@@ -4350,6 +4574,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             or master_bridge_waiting
             or reviews_waiting
             or delivery_waiting
+            or weekly_waiting_for_career_search
         )
         return {
             "skipped": False,
@@ -4363,6 +4588,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             "reviews_waiting": reviews_waiting,
             "delivery_waiting": delivery_waiting,
             "career_search_waiting": search_waiting,
+            "weekly_waiting_for_career_search": weekly_waiting_for_career_search,
             "career_search_progress": career_search_progress,
             "actions": actions,
             "next": (
@@ -4374,6 +4600,8 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 if validation_failed
                 else "apply the bounded execution-agent review bundle and resume this tick"
                 if reviews_waiting
+                else "apply the pre-publication career search results and resume this tick"
+                if weekly_waiting_for_career_search
                 else "complete the pending delivery bridge and resume this tick"
                 if delivery_waiting
                 else "apply the career search results and resume this tick"
@@ -4409,16 +4637,23 @@ def _career_search_period(now: datetime, schedule: dict[str, Any]) -> str:
 
 
 def _digest_due_now(kind: str, now: datetime, schedule: dict[str, Any]) -> bool:
+    if kind == "weekly":
+        return now >= _weekly_digest_due_at(now, schedule)
     from zoneinfo import ZoneInfo
 
     local = now.astimezone(ZoneInfo(schedule["timezone"]))
-    if kind == "daily":
-        value = str(schedule.get("daily_digest") or "18:00")
-        try:
-            hour, minute = (int(item) for item in value.split(":", 1))
-        except (TypeError, ValueError):
-            raise ValueError("daily_digest must use HH:MM")
-        return (local.hour, local.minute) >= (hour, minute)
+    value = str(schedule.get("daily_digest") or "18:00")
+    try:
+        hour, minute = (int(item) for item in value.split(":", 1))
+    except (TypeError, ValueError):
+        raise ValueError("daily_digest must use HH:MM")
+    return (local.hour, local.minute) >= (hour, minute)
+
+
+def _weekly_digest_due_at(now: datetime, schedule: dict[str, Any]) -> datetime:
+    from zoneinfo import ZoneInfo
+
+    local = now.astimezone(ZoneInfo(schedule["timezone"]))
     value = str(schedule.get("weekly_digest") or "MON 08:30").upper()
     try:
         day, clock = value.split(None, 1)
@@ -4428,9 +4663,8 @@ def _digest_due_now(kind: str, now: datetime, schedule: dict[str, Any]) -> bool:
     weekdays = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
     if day not in weekdays:
         raise ValueError("weekly_digest weekday is invalid")
-    return local.weekday() > weekdays[day] or (
-        local.weekday() == weekdays[day] and (local.hour, local.minute) >= (hour, minute)
-    )
+    delivery_day = local + timedelta(days=weekdays[day] - local.weekday())
+    return delivery_day.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
 
 def parser() -> argparse.ArgumentParser:
@@ -4493,6 +4727,8 @@ def parser() -> argparse.ArgumentParser:
         action="append",
         help="scan this changed source in addition to normally due sources; repeat as needed",
     )
+    control_scan = commands.add_parser("control-scan", help="fully read one active, roster-bound test homepage")
+    control_scan.add_argument("--source-id", required=True)
     scan.add_argument(
         "--max-error-rate",
         type=float,
@@ -4531,9 +4767,13 @@ def parser() -> argparse.ArgumentParser:
 
     review_apply = commands.add_parser("review-apply")
     review_apply.add_argument("--input", type=Path, required=True)
+    review_supplement = commands.add_parser("review-supplement", help="submit additional public evidence for a deferred review")
+    review_supplement.add_argument("--input", type=Path, required=True)
 
     career_search = commands.add_parser("career-search-apply")
     career_search.add_argument("--input", type=Path, required=True)
+    conference_watch = commands.add_parser("conference-watch-apply")
+    conference_watch.add_argument("--input", type=Path, required=True)
 
     commands.add_parser("doctor")
     resume = commands.add_parser("upgrade-resume", help="resume the existing configured runtime after upgrade")
@@ -4553,8 +4793,8 @@ def parser() -> argparse.ArgumentParser:
         dest="validation_action", required=True
     )
     for action in (
-        "init", "advance", "tick", "check", "registration", "smoke",
-        "observe", "bind-origin", "record-receipt", "record-publication", "import-observations",
+        "init", "advance", "tick", "check", "reconcile", "registration", "smoke",
+        "observe", "bind-origin", "record-receipt", "record-publication", "import-observations", "import-transports",
     ):
         action_parser = validation_actions.add_parser(action)
         action_parser.add_argument("--root", type=Path, required=True)
@@ -4577,14 +4817,23 @@ def parser() -> argparse.ArgumentParser:
             action_parser.add_argument(
                 "--evidence-source", choices=("local", "remote"), required=True
             )
-        if action in {"record-receipt", "record-publication", "import-observations"}:
+        if action == "check":
+            action_parser.add_argument("--require-transport", action="store_true")
+        if action in {"record-receipt", "record-publication", "import-observations", "import-transports"}:
             action_parser.add_argument("--input", type=Path, required=True)
 
     sandbox = commands.add_parser("sandbox-e2e")
     sandbox.add_argument("--apply", action="store_true")
     sandbox.add_argument("--confirmation")
 
-    commands.add_parser("schedule-tick", help=argparse.SUPPRESS)
+    tick = commands.add_parser("schedule-tick", help=argparse.SUPPRESS)
+    tick.add_argument("--grokbot-task-id")
+    tick.add_argument("--grokbot-run-id")
+    tick.add_argument("--grokbot-trigger", choices=("scheduled", "manual", "acceptance"))
+    ops = commands.add_parser("operations", help="inspect or apply private operational receipts")
+    ops.add_argument("operations_args", nargs=argparse.REMAINDER)
+    grokbot_acceptance.add_parser(commands)
+    grokbot_delivery_check.add_parser(commands)
     return root
 
 
@@ -4599,6 +4848,8 @@ def main(argv: list[str] | None = None) -> int:
         # Validation has its own explicit directory and must not create, migrate,
         # or accidentally open the user's production runtime.
         paths = None if args.command == "validation-profile" else _runtime_paths(args)
+        if args.command == "operations":
+            return operations.main(["--state-root", str(paths.state_root), *args.operations_args])
         handlers = {
             "onboarding": command_onboarding,
             "source-probe": command_source_probe,
@@ -4606,25 +4857,30 @@ def main(argv: list[str] | None = None) -> int:
             "source-routes": command_source_routes,
             "bootstrap": command_bootstrap,
             "scan": command_scan,
+            "control-scan": command_control_scan,
             "digest": command_digest,
             "digest-review-apply": command_digest_review_apply,
             "review-export": command_review_export,
             "review-apply": command_review_apply,
+            "review-supplement": command_review_supplement,
             "career-search-apply": command_career_search_apply,
+            "conference-watch-apply": command_conference_watch_apply,
             "doctor": command_doctor,
             "upgrade-resume": command_upgrade_resume,
             "debug-status": command_debug_status,
             "sandbox-e2e": command_sandbox,
             "validation-profile": command_validation_profile,
             "schedule-tick": command_schedule_tick,
+            "grokbot-acceptance": grokbot_acceptance.command,
+            "grokbot-delivery-check": grokbot_delivery_check.command,
         }
         data = handlers[args.command](args, paths)
         scan_partial = (
-            args.command == "scan"
+            args.command in {"scan", "control-scan"}
             and data.get("tracker_run_status") == "partial"
         )
         validation_failed = (
-            args.command == "scan"
+            args.command in {"scan", "control-scan"}
             and not data.get("validation", {}).get("passed", False)
         ) or (
             args.command == "schedule-tick"
@@ -4662,7 +4918,7 @@ def main(argv: list[str] | None = None) -> int:
             return 3
         if (
             args.command == "validation-profile"
-            and args.validation_action == "check"
+            and args.validation_action in {"check", "reconcile"}
             and profile_result.get("status") != "passed"
         ):
             payload = {
