@@ -18,6 +18,7 @@ SETTINGS = "control_debug_settings"
 FIRST = "control-debug:first"
 VERSION = rb"CTRL-[a-f0-9]{8}-[0-9]{5,}"
 MARKER = re.compile(rb'\bdata-people-tracking-debug-version=["\'](' + VERSION + rb')["\']')
+COMPARISON_DECISIONS = {"unchanged", "noise", "candidate", "changed"}
 
 
 def is_debug_name(name: str) -> bool:
@@ -185,6 +186,7 @@ def coverage_by_kind(state, *, since: str, until: str) -> dict:
         "registered_people": 0, "registered_sources": 0, "enabled_people": 0,
         "enabled_sources": 0, "observed_people": 0, "observed_sources": 0,
         "healthy_comparable_people": 0, "healthy_comparable_sources": 0,
+        "healthy_baseline_sources": 0,
         "not_observed_in_window_sources": 0, "never_observed_as_of_sources": 0,
         "overdue_current_schedule_sources": 0, "latest_status_counts_as_of": {},
         "observation_status_counts": {}, "review_disposition_counts_current": {},
@@ -199,7 +201,10 @@ def coverage_by_kind(state, *, since: str, until: str) -> dict:
         (until,),
     ).fetchall()
     observations = state.db.execute(
-        """SELECT o.source_id,o.decision_status,o.health_status FROM observations o JOIN runs r USING(run_id)
+        """SELECT o.source_id,o.decision_status,o.health_status,
+                  CASE WHEN json_valid(o.quality_json)
+                  THEN json_extract(o.quality_json,'$.usable') END AS quality_usable
+           FROM observations o JOIN runs r USING(run_id)
            WHERE r.purpose='production' AND julianday(o.observed_at)>julianday(?)
            AND julianday(o.observed_at)<=julianday(?)""", (since, until)
     ).fetchall()
@@ -230,7 +235,11 @@ def coverage_by_kind(state, *, since: str, until: str) -> dict:
             sets[kind]["observed_people"].add(source["person_key"])
         else:
             item["not_observed_in_window_sources"] += 1
-        if any(o["health_status"] == "healthy" and o["decision_status"] in {"unchanged", "noise", "candidate", "changed"} for o in source_obs):
+        if any(o["health_status"] == "healthy" and o["decision_status"] == "baseline"
+               and o["quality_usable"] != 0 for o in source_obs):
+            item["healthy_baseline_sources"] += 1
+        if any(o["health_status"] == "healthy" and o["decision_status"] in COMPARISON_DECISIONS
+               and o["quality_usable"] != 0 for o in source_obs):
             item["healthy_comparable_sources"] += 1
             sets[kind]["healthy_comparable_people"].add(source["person_key"])
         for obs in source_obs:
@@ -263,7 +272,13 @@ def status(state, *, now: datetime, timezone_name: str, tick: dict | None = None
     seen = db.execute(
         """SELECT COUNT(DISTINCT s.person_key),COUNT(DISTINCT o.source_id),
                   COUNT(DISTINCT CASE WHEN o.health_status='healthy' AND
-                      o.decision_status IN ('unchanged','noise','candidate','changed')
+                      o.decision_status IN ('unchanged','noise','candidate','changed') AND
+                      COALESCE(CASE WHEN json_valid(o.quality_json)
+                      THEN json_extract(o.quality_json,'$.usable') END, 1) != 0
+                      THEN o.source_id END),
+                  COUNT(DISTINCT CASE WHEN o.health_status='healthy' AND o.decision_status='baseline' AND
+                      COALESCE(CASE WHEN json_valid(o.quality_json)
+                      THEN json_extract(o.quality_json,'$.usable') END, 1) != 0
                       THEN o.source_id END)
            FROM observations o JOIN sources s USING(source_id)
            JOIN people p USING(person_key) JOIN runs r USING(run_id)
@@ -277,6 +292,17 @@ def status(state, *, now: datetime, timezone_name: str, tick: dict | None = None
            AND julianday(started_at)<=julianday(?) ORDER BY julianday(started_at) DESC LIMIT 1""",
         (now.isoformat(),),
     ).fetchone()
+    scan = db.execute(
+        """SELECT completed_at,
+                  json_extract(metrics_json,'$.validation.coverage_by_kind') AS coverage
+           FROM runtime_runs
+           WHERE action='scan' AND julianday(completed_at)<=julianday(?)
+             AND json_valid(metrics_json)
+             AND COALESCE(json_extract(metrics_json,'$.strict_source_ids'),0)=0
+           ORDER BY julianday(completed_at) DESC, run_id DESC LIMIT 1""",
+        (now.isoformat(),),
+    ).fetchone()
+    career_progress = state.get_meta("last_career_search_progress", {})
     sources = []
     for row in db.execute(
         """SELECT s.source_id,s.kind,s.tracking_enabled,s.next_check_at,s.health_status,
@@ -310,19 +336,28 @@ def status(state, *, now: datetime, timezone_name: str, tick: dict | None = None
         source["transport_receipt_count"] = len(history)
         sources.append(source)
     flags = ("roster_sync_failed", "roster_bridge_waiting", "master_bridge_waiting",
-             "validation_failed", "reviews_waiting")
+             "validation_failed", "reviews_waiting", "weekly_waiting_for_career_search")
     return {
         "version": __version__, "timezone": timezone_name,
         "generated_at": now.isoformat(), "coverage_since": cutoff,
         "coverage": dict(zip(
             ("enabled_people", "enabled_sources", "observed_people",
-             "observed_sources", "healthy_comparable_sources"), (*active, *seen)
+             "observed_sources", "healthy_comparable_sources", "healthy_baseline_sources"), (*active, *seen)
         )),
         "last_run": dict(last) if last else None,
+        "last_scan_coverage": (
+            {"completed_at": scan["completed_at"], "by_source_kind": json.loads(scan["coverage"])}
+            if scan and scan["coverage"] else None
+        ),
+        "career_search_coverage": {
+            field: career_progress.get(field)
+            for field in ("window_key", "coverage_through", "search_target_until",
+                          "final_cutoff_at", "pending_count", "eligible_count")
+        } if isinstance(career_progress, dict) and career_progress else None,
         "coverage_by_kind": coverage_by_kind(state, since=cutoff, until=now.isoformat()),
         "control_sources": sources,
         "tick_blockers": [flag for flag in flags if tick and tick.get(flag)],
-        "scope": "production database observations; excludes test profiles from coverage",
+        "scope": "production observation window excludes test profiles; recent scan counts use the recorded run scope",
     }
 
 
@@ -339,7 +374,8 @@ def markdown(report: dict) -> str:
         "**人员跟踪 Debug 回执**",
         f"{when(report['generated_at'])}（{zone.key}） · {report['version']}",
         f"过去 84 小时：观察 {c['observed_people']} 人、{c['observed_sources']} 个来源，"
-        f"可健康比较 {c['healthy_comparable_sources']} 个。当前启用 {c['enabled_people']} 人。",
+        f"可健康比较 {c['healthy_comparable_sources']} 个，健康建立基线 {c.get('healthy_baseline_sources', 0)} 个。"
+        f"当前启用 {c['enabled_people']} 人。",
         f"最近扫描：{when(last.get('started_at'))}（{last.get('status', '无记录')}）。",
     ]
     if report["tick_blockers"]:
@@ -350,10 +386,38 @@ def markdown(report: dict) -> str:
         issues = sum(statuses.get(key, 0) for key in ("source_issue", "source_issue_pending", "parser_anomaly", "binding_review", "binding_conflict"))
         lines.append(f"- {kind}：当前启用 {row['enabled_people']} 人/{row['enabled_sources']} 源；"
                      f"窗口观察 {row['observed_sources']} 源，可比较 {row['healthy_comparable_sources']} 源；"
+                     f"健康建立基线 {row.get('healthy_baseline_sources', 0)} 源；"
                      f"未观察 {row['not_observed_in_window_sources']} 源，异常观察 {issues} 次；"
                      f"候选 {statuses.get('candidate', 0)} 次、确认变化 {statuses.get('changed', 0)} 次。")
     if funnel:
         lines.append("登记/启用与到期数取当前状态；窗口覆盖取实际生产观察，不据此反推历史登记或到期。")
+    if scan := report.get("last_scan_coverage"):
+        lines.append(f"{when(scan['completed_at'])} 完成的扫描分渠道统计，采用该轮实际范围。")
+        labels = {
+            "not_selected": "本轮未选中",
+            "not_due_or_requested": "本轮无到期或指定来源",
+            "not_attempted": "本轮未尝试",
+            "failed": "尝试均失败",
+            "partial": "部分完成",
+            "checked": "已检查",
+        }
+        for kind, row in scan["by_source_kind"].items():
+            if row["enabled"]:
+                limit_note = "，失败率超阈值" if row["exceeds_error_limit"] else ""
+                lines.append(
+                    f"- {kind} {labels.get(row['status'], '状态未知')}。启用 {row['enabled']}，"
+                    f"进入计划 {row['planned']}，已尝试 {row['attempted']}，失败 {row['failed']}，"
+                    f"健康建立基线 {row['healthy_baselines']}，可比较 {row['healthy_comparable']}，"
+                    f"健康但未完成比较 {row['healthy_without_comparison']}，"
+                    f"未进入计划 {row['not_planned']}，计划内未尝试 {row['planned_not_attempted']}"
+                    f"{limit_note}。"
+                )
+    if career := report.get("career_search_coverage"):
+        lines.append(
+            f"职业周搜目标截止 {when(career['search_target_until'])}（{career.get('window_key') or '当前轮次'}），"
+            f"完整覆盖至 {when(career['coverage_through'])}，最终截止 {when(career['final_cutoff_at'])}。"
+            f"待处理 {career['pending_count']} 项，纳入 {career['eligible_count']} 人。"
+        )
     if not report["control_sources"]:
         lines.append("控制主页待接入，尚无线上测试回执。")
     for source in report["control_sources"]:

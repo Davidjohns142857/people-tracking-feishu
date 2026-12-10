@@ -41,7 +41,9 @@ def test_isolated_host_prompt_consumes_career_action_without_bypassing_review(tm
     assert "payload_file" in message
     assert "career-search-apply --input" in message
     assert "标准事实审核候选" in message
-    assert "搜索未完成不阻断" in message
+    assert "weekly_waiting_for_career_search" in message
+    assert "search_since" in message and "search_until" in message
+    assert "等待结束后正常交付" in message
     assert "事件日期" in message and "观察时间" in message
     plans = openclaw_cron_plan(launcher, "Asia/Shanghai")
     assert len(plans) == 1
@@ -53,7 +55,7 @@ def test_isolated_host_prompt_consumes_career_action_without_bypassing_review(tm
 def test_release_version_and_handoff_expose_consistent_upgrade_contract():
     version = (ROOT / "VERSION").read_text().strip()
     package = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    assert version == "0.11.0-portable.4"
+    assert version == "0.11.0-portable.5"
     assert package["project"]["version"] == version.split("-portable.")[0]
     readme = (ROOT / "README.md").read_text()
     assert readme.count('release_version="' + version + '"') == 2

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .debug_status import is_debug_name, record_fetch, link_fetch_observation, control_binding
+from .debug_status import COMPARISON_DECISIONS, is_debug_name, record_fetch, link_fetch_observation, control_binding
 
 import hashlib
 import json
@@ -554,6 +554,80 @@ def _scan_validation(
     }
 
 
+def _scan_coverage_by_kind(
+    *,
+    selected_kinds: tuple[str, ...],
+    enabled: list[dict[str, Any]],
+    due_or_requested: list[dict[str, Any]],
+    planned: list[dict[str, Any]],
+    outcomes: list[dict[str, Any]],
+    observation_errors: list[dict[str, Any]],
+    max_error_rate: float,
+) -> dict[str, Any]:
+    """Count actual scan phases, including failed attempts without observations."""
+
+    counts = {
+        kind: dict.fromkeys(
+            ("enabled", "due_or_requested", "planned", "observed", "failed",
+             "healthy_baselines", "healthy_comparable", "healthy_without_comparison"),
+            0,
+        )
+        for kind in SOURCE_KINDS
+    }
+    for field, sources in (
+        ("enabled", enabled),
+        ("due_or_requested", due_or_requested),
+        ("planned", planned),
+        ("observed", outcomes),
+        ("failed", observation_errors),
+    ):
+        for source in sources:
+            counts[source["kind"]][field] += 1
+    attempted_without_observation = _counts(error["kind"] for error in observation_errors)
+    for item in outcomes:
+        channel = counts[item["kind"]]
+        if item["health_status"] != "healthy" or item["decision"] in _ERROR_DECISIONS:
+            channel["failed"] += 1
+        elif item["decision"] == "baseline":
+            channel["healthy_baselines"] += 1
+        elif item["compared_with_baseline"]:
+            channel["healthy_comparable"] += 1
+        else:
+            channel["healthy_without_comparison"] += 1
+
+    result = {}
+    for kind, channel in counts.items():
+        attempted = channel["observed"] + attempted_without_observation.get(kind, 0)
+        deferred = channel["due_or_requested"] - channel["planned"]
+        not_attempted = channel["planned"] - attempted
+        error_rate = channel["failed"] / attempted if attempted else None
+        if not channel["enabled"]:
+            status = "no_enabled_sources"
+        elif kind not in selected_kinds:
+            status = "not_selected"
+        elif not channel["due_or_requested"]:
+            status = "not_due_or_requested"
+        elif not attempted:
+            status = "not_attempted"
+        elif channel["failed"] == attempted:
+            status = "failed"
+        elif deferred or not_attempted or channel["failed"] or channel["healthy_without_comparison"]:
+            status = "partial"
+        else:
+            status = "checked"
+        result[kind] = {
+            **channel,
+            "attempted": attempted,
+            "not_planned": channel["enabled"] - channel["planned"],
+            "deferred_before_plan": deferred,
+            "planned_not_attempted": not_attempted,
+            "error_rate": round(error_rate, 6) if error_rate is not None else None,
+            "exceeds_error_limit": error_rate > max_error_rate if error_rate is not None else None,
+            "status": status,
+        }
+    return result
+
+
 def control_source_due(state: PortableState, config: dict[str, Any], *, now: datetime) -> bool:
     """Opt-in cadence for one authority-bound control page, including recovery cooldown.
 
@@ -617,13 +691,14 @@ def scan_due(
     # No credential is read and no model/API is instantiated; grey-zone evidence
     # is exported for the Agent executing the Skill at report preparation time.
     _assert_execution_agent_review_policy(config)
-    enabled_sources = [
+    all_enabled_sources = [
         {**source, "person_key": person["person_key"], "canonical_name": person["canonical_name"]}
         for person in state.tracker.list_people()
         for source in person["sources"]
         if int(source.get("tracking_enabled", 1)) == 1
-        and source.get("kind") in selected_kinds
+        and source.get("kind") in SOURCE_KINDS
     ]
+    enabled_sources = [source for source in all_enabled_sources if source["kind"] in selected_kinds]
     explicitly_selected = {str(value) for value in source_ids or [] if str(value)}
     if strict_source_ids:
         if force_all or not explicitly_selected:
@@ -656,6 +731,7 @@ def scan_due(
                 str(item.get("source_id") or ""),
             ),
         )
+    due_or_requested = selected_sources
     tracker_run = state.tracker.start_run("feishu-portable-scan")
     runtime_run = state.begin_run("scan")
     started = perf_counter()
@@ -681,7 +757,9 @@ def scan_due(
     # person().sources and list_due_sources expose different projections.
     fetch_context = {
         row["source_id"]: dict(row) for row in state.db.execute(
-            """SELECT s.source_id,s.snapshot_json,p.aliases_json,p.profile_json
+            """SELECT s.source_id,s.snapshot_json,p.aliases_json,p.profile_json,
+                      CASE WHEN json_valid(s.quality_json)
+                      THEN json_extract(s.quality_json, '$.usable') END AS _stored_quality_usable
                FROM sources s JOIN people p USING(person_key)"""
         )
     }
@@ -831,6 +909,12 @@ def scan_due(
                     "kind": source["kind"],
                     "decision": decision.status,
                     "health_status": decision.health_status,
+                    "compared_with_baseline": (
+                        bool(source.get("snapshot_json")) and decision.health_status == "healthy"
+                        and decision.status in COMPARISON_DECISIONS
+                        and decision.quality_usable is not False
+                        and (observation.status_code != 304 or source.get("_stored_quality_usable") != 0)
+                    ),
                     "summary": decision.summary,
                 }
             )
@@ -858,6 +942,15 @@ def scan_due(
             full_fetch_planned=full_fetch_planned,
             full_fetch_attempted=full_fetch_attempted,
             observation_errors=len(observation_errors),
+        )
+        validation["coverage_by_kind"] = _scan_coverage_by_kind(
+            selected_kinds=selected_kinds,
+            enabled=all_enabled_sources,
+            due_or_requested=due_or_requested,
+            planned=sources,
+            outcomes=outcomes,
+            observation_errors=observation_errors,
+            max_error_rate=max_error_rate,
         )
         metrics = {
             "tracker_run_id": tracker_run,

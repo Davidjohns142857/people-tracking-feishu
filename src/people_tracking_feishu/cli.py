@@ -51,7 +51,12 @@ from .master import (
     sync_visible_master,
     visible_records,
 )
-from .reporting import markdown_http_url, materialize_window_events, write_agent_review_bundle
+from .reporting import (
+    markdown_http_url,
+    materialize_window_events,
+    resolve_report_window,
+    write_agent_review_bundle,
+)
 from .career_discovery import apply_weekly_career_search, prepare_weekly_career_search
 from .digest_editor import apply_editorial_review
 from .recovery import recovery_due
@@ -3131,12 +3136,13 @@ def command_review_apply(args: argparse.Namespace, paths: RuntimePaths) -> dict[
 def command_career_search_apply(
     args: argparse.Namespace, paths: RuntimePaths
 ) -> dict[str, Any]:
-    if load_config(paths).get("state") != "enabled":
+    config = load_config(paths)
+    if config.get("state") != "enabled":
         raise ValueError("career search requires enabled tracking")
     payload = _json_file(args.input)
     state = PortableState(paths.database)
     try:
-        return apply_weekly_career_search(state, payload)
+        return apply_weekly_career_search(state, payload, timezone_name=config["schedule"]["timezone"])
     finally:
         state.close()
 
@@ -4167,6 +4173,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
         reviews_waiting = False
         delivery_waiting = False
         search_waiting = False
+        weekly_waiting_for_career_search = False
         career_search_progress = None
         if not (validation_failed or roster_bridge_waiting or master_bridge_waiting):
             through = datetime.now(timezone.utc)
@@ -4210,16 +4217,34 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                     })
             if not reviews_waiting:
                 schedule = config["schedule"]
+                final_search_target = None
+                search_period_at = now
+                if _digest_due_now("weekly", now, schedule) and (
+                    state.get_meta("scheduler_digest_weekly")
+                    != _scheduler_period("weekly", now, schedule["timezone"])
+                ):
+                    weekly_window = resolve_report_window(
+                        state, audience="public", output_kind="weekly",
+                        timezone_name=schedule["timezone"], at=through,
+                    )
+                    if not state.report(weekly_window.report_key):
+                        final_search_target = through
+                        # A delayed report still belongs to the search period
+                        # associated with its configured weekly delivery day.
+                        search_period_at = _weekly_digest_due_at(now, schedule)
                 discovery = prepare_weekly_career_search(
                     state, at=through, timezone_name=schedule["timezone"],
-                    window_key=_career_search_period(now, schedule),
+                    window_key=_career_search_period(search_period_at, schedule),
+                    finalize_through=final_search_target,
                 )
                 career_search_progress = {
                     key: discovery[key] for key in (
                         "window_key", "status", "eligible_count", "completed_count",
-                        "pending_count", "next_retry_at",
+                        "pending_count", "next_retry_at", "skipped_count",
+                        "search_target_until", "final_cutoff_at", "coverage_through",
                     )
                 }
+                state.set_meta("last_career_search_progress", career_search_progress)
                 request = discovery.get("request")
                 if request:
                     search_waiting = True
@@ -4233,6 +4258,13 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                         "completed_count": discovery["completed_count"],
                         "next": "Search the assigned people, then run career-search-apply --input FILE",
                     })
+                    if final_search_target is not None and discovery["final_cutoff_at"]:
+                        cutoff = datetime.fromisoformat(discovery["final_cutoff_at"])
+                        # Allow the current host turn to finish before freezing
+                        # the report. An unavailable search cannot hold delivery.
+                        weekly_waiting_for_career_search = (
+                            through - cutoff < _ROSTER_CHECKPOINT_MAX_AGE
+                        )
         if config.get("conference_watch") and not (
             validation_failed or roster_bridge_waiting or master_bridge_waiting or reviews_waiting or search_waiting
         ):
@@ -4252,6 +4284,8 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 continue
             prepared_period = _scheduler_period(kind, now, config["schedule"]["timezone"])
             if state.get_meta(f"scheduler_digest_{kind}") == prepared_period:
+                continue
+            if kind == "weekly" and weekly_waiting_for_career_search:
                 continue
             if reviews_waiting and any(
                 action.get("kind") in {"career", "academic", "material"} for action in actions
@@ -4445,6 +4479,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             or master_bridge_waiting
             or reviews_waiting
             or delivery_waiting
+            or weekly_waiting_for_career_search
         )
         return {
             "skipped": False,
@@ -4458,6 +4493,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             "reviews_waiting": reviews_waiting,
             "delivery_waiting": delivery_waiting,
             "career_search_waiting": search_waiting,
+            "weekly_waiting_for_career_search": weekly_waiting_for_career_search,
             "career_search_progress": career_search_progress,
             "actions": actions,
             "next": (
@@ -4469,6 +4505,8 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 if validation_failed
                 else "apply the bounded execution-agent review bundle and resume this tick"
                 if reviews_waiting
+                else "apply the pre-publication career search results and resume this tick"
+                if weekly_waiting_for_career_search
                 else "complete the pending delivery bridge and resume this tick"
                 if delivery_waiting
                 else "apply the career search results and resume this tick"
@@ -4504,16 +4542,23 @@ def _career_search_period(now: datetime, schedule: dict[str, Any]) -> str:
 
 
 def _digest_due_now(kind: str, now: datetime, schedule: dict[str, Any]) -> bool:
+    if kind == "weekly":
+        return now >= _weekly_digest_due_at(now, schedule)
     from zoneinfo import ZoneInfo
 
     local = now.astimezone(ZoneInfo(schedule["timezone"]))
-    if kind == "daily":
-        value = str(schedule.get("daily_digest") or "18:00")
-        try:
-            hour, minute = (int(item) for item in value.split(":", 1))
-        except (TypeError, ValueError):
-            raise ValueError("daily_digest must use HH:MM")
-        return (local.hour, local.minute) >= (hour, minute)
+    value = str(schedule.get("daily_digest") or "18:00")
+    try:
+        hour, minute = (int(item) for item in value.split(":", 1))
+    except (TypeError, ValueError):
+        raise ValueError("daily_digest must use HH:MM")
+    return (local.hour, local.minute) >= (hour, minute)
+
+
+def _weekly_digest_due_at(now: datetime, schedule: dict[str, Any]) -> datetime:
+    from zoneinfo import ZoneInfo
+
+    local = now.astimezone(ZoneInfo(schedule["timezone"]))
     value = str(schedule.get("weekly_digest") or "MON 08:30").upper()
     try:
         day, clock = value.split(None, 1)
@@ -4523,9 +4568,8 @@ def _digest_due_now(kind: str, now: datetime, schedule: dict[str, Any]) -> bool:
     weekdays = {"MON": 0, "TUE": 1, "WED": 2, "THU": 3, "FRI": 4, "SAT": 5, "SUN": 6}
     if day not in weekdays:
         raise ValueError("weekly_digest weekday is invalid")
-    return local.weekday() > weekdays[day] or (
-        local.weekday() == weekdays[day] and (local.hour, local.minute) >= (hour, minute)
-    )
+    delivery_day = local + timedelta(days=weekdays[day] - local.weekday())
+    return delivery_day.replace(hour=hour, minute=minute, second=0, microsecond=0)
 
 
 def parser() -> argparse.ArgumentParser:

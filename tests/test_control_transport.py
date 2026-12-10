@@ -245,10 +245,11 @@ def test_per_kind_funnel_uses_window_observations_not_current_health(tmp_path, m
         sources = {s["kind"]: s for s in person["sources"]}
         now = datetime.now(timezone.utc)
         run = state.tracker.start_run("fixture")
-        for kind, status, health, delta in [("homepage", "unchanged", "healthy", -1), ("scholar", "source_issue", "http_error", -1), ("homepage", "source_issue", "http_error", 1)]:
+        for kind, status, health, delta in [("homepage", "unchanged", "healthy", -1), ("scholar", "source_issue", "http_error", -1), ("scholar", "unchanged", "healthy", -2), ("homepage", "source_issue", "http_error", 1)]:
             at = (now + timedelta(hours=delta)).isoformat()
-            state.db.execute("INSERT INTO observations(observation_id,run_id,source_id,observed_at,health_status,decision_status,score,delta_json,summary,reviewer) VALUES(?,?,?,?,?,?,0,'{}','','fixture')",
-                             (kind + str(delta), run, sources[kind]["source_id"], at, health, status))
+            quality = '{"usable":false}' if kind == "scholar" and status == "unchanged" else '{}'
+            state.db.execute("INSERT INTO observations(observation_id,run_id,source_id,observed_at,health_status,decision_status,score,delta_json,summary,reviewer,quality_json) VALUES(?,?,?,?,?,?,0,'{}','','fixture',?)",
+                             (kind + str(delta), run, sources[kind]["source_id"], at, health, status, quality))
         state.tracker.complete_run(run)
         state.db.execute("UPDATE sources SET tracking_enabled=0,health_status='http_error' WHERE kind='homepage'")
         result = debug_status.coverage_by_kind(state, since=(now-timedelta(hours=84)).isoformat(), until=now.isoformat())
@@ -257,7 +258,62 @@ def test_per_kind_funnel_uses_window_observations_not_current_health(tmp_path, m
         assert homepage["healthy_comparable_sources"] == 1
         assert homepage["latest_status_counts_as_of"] == {"unchanged": 1}
         assert result["kinds"]["scholar"]["healthy_comparable_sources"] == 0
-        assert result["kinds"]["scholar"]["observation_status_counts"] == {"source_issue": 1}
+        assert result["kinds"]["scholar"]["observation_status_counts"] == {"source_issue": 1, "unchanged": 1}
         assert "historical enrollment unavailable" in result["registration_scope"]
+    finally:
+        state.close()
+
+
+def test_scan_receipt_exposes_failed_and_unselected_channels_without_global_failure(tmp_path, monkeypatch):
+    paths, config = _enabled_scan_config(tmp_path)
+    state = PortableState(paths.database)
+    try:
+        state.tracker.add_person("Homepage Fixture", urls=["https://example.org/profile"])
+        state.tracker.add_person("Scholar Fixture", urls=["https://scholar.google.com/citations?user=FIXTURE"])
+        for index in range(10):
+            state.tracker.add_person(f"GitHub Fixture {index}", urls=[f"https://github.com/gittest{index}"])
+
+        def fetch(source):
+            if source["kind"] == "homepage":
+                return FetchObservation(body=None, status_code=404, final_url=source["url"])
+            assert source["kind"] == "github"
+            return FetchObservation(
+                body={
+                    "profile": {"login": source["url"].rsplit("/", 1)[-1], "name": source["canonical_name"]},
+                    "repositories": [{"name": "fixture", "description": "Repository for a test project"}],
+                },
+                status_code=200,
+                final_url=source["url"],
+            )
+
+        monkeypatch.setattr(tracking, "_fetch", fetch)
+        result = tracking.scan_due(
+            state, paths, config, force_all=True, source_kinds=["homepage", "github"], homepage_retries=0,
+        )
+        assert result["validation"]["passed"]
+        channels = result["validation"]["coverage_by_kind"]
+        assert channels["homepage"]["exceeds_error_limit"] is True
+        assert channels["homepage"]["status"] == "failed"
+        assert channels["github"]["healthy_baselines"] == 10
+        assert channels["github"]["healthy_comparable"] == 0
+        assert channels["scholar"]["not_planned"] == 1
+        assert channels["scholar"]["status"] == "not_selected"
+        assert channels["scholar"]["error_rate"] is None
+        now = datetime.now(timezone.utc)
+        state.set_meta("last_career_search_progress", {
+            "coverage_through": now.isoformat(),
+            "search_target_until": now.isoformat(),
+            "final_cutoff_at": now.isoformat(),
+            "pending_count": 2, "eligible_count": 10,
+        })
+        debug = debug_status.status(state, now=now, timezone_name="Asia/Shanghai")
+        assert debug["last_scan_coverage"]["by_source_kind"] == channels
+        assert debug["coverage"]["healthy_baseline_sources"] == 10
+        assert debug["coverage"]["healthy_comparable_sources"] == 0
+        markdown = debug_status.markdown(debug)
+        assert "失败率超阈值" in markdown
+        assert "scholar 本轮未选中" in markdown
+        assert "职业周搜目标截止" in markdown
+        assert "待处理 2 项，纳入 10 人" in markdown
     finally:
         state.close()
