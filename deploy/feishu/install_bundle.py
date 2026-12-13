@@ -167,8 +167,11 @@ def dependency_report(
 ) -> dict[str, Any]:
     python = choose_python(args.python)
     adopting_grokbot = getattr(args, "grokbot_runtime_migration", False)
-    if adopting_grokbot and (args.runtime_mode != "grokbot" or not getattr(args, "upgrade", False)):
-        raise RuntimeError("--grokbot-runtime-migration requires --upgrade and --runtime-mode grokbot")
+    if adopting_grokbot and (
+        args.runtime_mode != "grokbot"
+        or not (getattr(args, "upgrade", False) or getattr(args, "grokbot_adopt_validated", False))
+    ):
+        raise RuntimeError("--grokbot-runtime-migration requires Grokbot mode and an existing runtime")
     if configured_mode and args.runtime_mode not in {"auto", configured_mode} and not adopting_grokbot:
         raise RuntimeError("requested runtime differs from the existing configuration")
     runtime_mode = args.runtime_mode if adopting_grokbot else configured_mode or args.runtime_mode
@@ -302,12 +305,14 @@ def runtime_roots(home: Path) -> tuple[Path, Path]:
     )
 
 
-def existing_setup(home: Path, *, require_upgrade: bool = False) -> dict[str, Any]:
+def existing_setup(
+    home: Path, *, require_upgrade: bool = False, adopt_validated: bool = False,
+) -> dict[str, Any]:
     config, state = runtime_roots(home)
     config_path = config / "config.json"
     database = state / "people-tracking.sqlite3"
     if not config_path.exists() and not config_path.is_symlink():
-        if require_upgrade:
+        if require_upgrade or adopt_validated:
             raise RuntimeError("upgrade requested but the existing config.json was not found; check the runtime roots")
         return {"phase": "fresh", "config": str(config_path), "database": str(database)}
     if config_path.is_symlink() or not config_path.is_file() or config_path.stat().st_mode & 0o077:
@@ -327,8 +332,10 @@ def existing_setup(home: Path, *, require_upgrade: bool = False) -> dict[str, An
         raise RuntimeError("existing configuration is invalid; keep it and verify the configured runtime roots") from exc
     if require_upgrade and config_state != "enabled":
         raise RuntimeError("upgrade requires the previously enabled configuration")
-    if config_state == "enabled" and (database.is_symlink() or not database.is_file()):
-        raise RuntimeError("enabled configuration has no existing database at its runtime root")
+    if adopt_validated and config_state != "validated":
+        raise RuntimeError("Grokbot adoption requires the previously validated configuration")
+    if (config_state == "enabled" or adopt_validated) and (database.is_symlink() or not database.is_file()):
+        raise RuntimeError("configuration has no existing regular database at its runtime root")
     if mode in {None, "auto"}:
         previous = home / ".config/people-tracking-feishu/install-state.json"
         if previous.is_file() and not previous.is_symlink():
@@ -336,7 +343,9 @@ def existing_setup(home: Path, *, require_upgrade: bool = False) -> dict[str, An
             if saved_mode in RUNTIME_MODES:
                 mode = saved_mode
     return {
-        "phase": "upgrade" if config_state == "enabled" else "configured_inactive",
+        "phase": "upgrade" if config_state == "enabled" else (
+            "validated_adoption" if adopt_validated else "configured_inactive"
+        ),
         "config": str(config_path), "database": str(database),
         "config_sha256": hashlib.sha256(raw).hexdigest(),
         "configured_mode": mode if mode in RUNTIME_MODES else None,
@@ -344,7 +353,14 @@ def existing_setup(home: Path, *, require_upgrade: bool = False) -> dict[str, An
 
 
 def plan(args: argparse.Namespace, root: Path, home: Path) -> dict[str, Any]:
-    setup = existing_setup(home, require_upgrade=getattr(args, "upgrade", False))
+    adopt_validated = getattr(args, "grokbot_adopt_validated", False)
+    if adopt_validated and (
+        args.runtime_mode != "grokbot" or not getattr(args, "grokbot_runtime_migration", False)
+    ):
+        raise RuntimeError("--grokbot-adopt-validated requires Grokbot mode and runtime migration")
+    setup = existing_setup(
+        home, require_upgrade=getattr(args, "upgrade", False), adopt_validated=adopt_validated,
+    )
     dependencies = dependency_report(args, home, configured_mode=setup.get("configured_mode"))
     share = home / ".local" / "share" / "people-tracking-feishu"
     config = home / ".config" / "people-tracking-feishu"
@@ -438,7 +454,7 @@ print(json.dumps({"ok": True, "version": __version__, "state": config["state"]})
         private_config = Path(tmp) / "config.json"
         secure_write(private_config, content.decode("utf-8"))
         snapshot = ""
-        if setup["phase"] == "upgrade":
+        if setup["phase"] in {"upgrade", "validated_adoption"}:
             database = Path(setup["database"])
             snapshot = str(Path(tmp) / "compat.sqlite3")
             deadline = monotonic() + 45
@@ -718,7 +734,9 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
         "secrets_read": False,
     }
     secure_write(install_state_path, json.dumps(install_state, ensure_ascii=False, indent=2) + "\n")
-    if setup["phase"] != "fresh":
+    if setup["phase"] == "validated_adoption":
+        smoke_argv = [str(launcher), "bootstrap", "--help"]
+    elif setup["phase"] != "fresh":
         smoke_argv = [str(launcher), "upgrade-resume", "--help"]
     else:
         smoke_argv = [str(launcher), "doctor", "--json"]
@@ -734,6 +752,8 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
         raise RuntimeError(f"installed launcher smoke failed: {detail}")
     if setup["phase"] == "upgrade":
         next_step = "reload Skill, then run people-tracking-feishu upgrade-resume --json in the same Agent"
+    elif setup["phase"] == "validated_adoption":
+        next_step = "keep the configuration validated until the user explicitly authorizes bootstrap"
     elif setup["phase"] == "configured_inactive":
         next_step = "reload Skill; retain the existing inactive configuration"
     else:
@@ -751,12 +771,19 @@ def _apply_install_unchecked(args: argparse.Namespace, root: Path, home: Path, p
             "--state-root", str(Path(setup["database"]).parent),
             "upgrade-resume", "--launcher", str(launcher), "--json",
         ] if setup["phase"] == "upgrade" else None,
+        "activation_required": setup["phase"] == "validated_adoption",
+        "activation_argv": [
+            str(launcher), "--config-root", str(Path(setup["config"]).parent),
+            "--state-root", str(Path(setup["database"]).parent),
+            "bootstrap", "--confirmation", "确认启用", "--launcher", str(launcher), "--json",
+        ] if setup["phase"] == "validated_adoption" else None,
         "restart_agent_required": True,
         "next": next_step,
     }
     if preview["runtime_mode"] == "grokbot":
         result["grokbot"] = {
-            "status": "installed_pending_scheduled_validation",
+            "status": "installed_pending_activation"
+            if result["activation_required"] else "installed_pending_scheduled_validation",
             "skill_file": str(release / "packages" / "feishu" / "people-tracking" / "SKILL.md"),
             "external_task_modified": False,
         }
@@ -1006,7 +1033,11 @@ def parser() -> argparse.ArgumentParser:
     action.add_argument("--apply", action="store_true")
     action.add_argument("--rollback", action="store_true")
     root.add_argument("--home", type=Path, default=Path.home())
-    root.add_argument("--upgrade", action="store_true", help="require and retain an existing enabled configuration")
+    existing = root.add_mutually_exclusive_group()
+    existing.add_argument("--upgrade", action="store_true",
+                          help="require and retain an existing enabled configuration")
+    existing.add_argument("--grokbot-adopt-validated", action="store_true",
+                          help="install around an existing validated Grokbot runtime without enabling it")
     root.add_argument("--config-root", type=Path, help="reuse the active runtime's custom configuration root")
     root.add_argument("--state-root", type=Path, help="reuse the active runtime's custom state root")
     root.add_argument("--python")

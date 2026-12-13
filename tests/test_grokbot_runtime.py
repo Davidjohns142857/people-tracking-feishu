@@ -136,6 +136,28 @@ def test_status_readback_excludes_host_ids_and_observes_exact_state_root(tmp_pat
     assert "internal-id" not in json.dumps(result) and "secret-task" not in json.dumps(result)
 
 
+def test_validated_grokbot_returns_activation_required_and_keeps_exact_roots(tmp_path, monkeypatch):
+    state, paths, config = runtime(tmp_path)
+    state.close()
+    config.update(state="validated", runtime={"mode": "grokbot"})
+    monkeypatch.setattr(cli, "load_config", lambda *_args, **_kwargs: config)
+    monkeypatch.setenv("PEOPLE_TRACKING_FEISHU_CONFIG_ROOT", str(tmp_path / "wrong-config"))
+    monkeypatch.setenv("PEOPLE_TRACKING_FEISHU_STATE_ROOT", str(tmp_path / "wrong-state"))
+    args = argparse.Namespace(launcher=tmp_path / "existing-launcher")
+    handoff = cli._install_configured_scheduler(config, args, paths)
+    assert handoff["tick_argv"] == [str(args.launcher), "--config-root", str(paths.config_root),
+                                   "--state-root", str(paths.state_root), "schedule-tick", "--json"]
+
+    resume = cli.command_upgrade_resume(args, paths)
+    tick = cli.command_schedule_tick(args, paths)
+    assert resume["status"] == tick["status"] == "activation_required"
+    assert resume["required_confirmation"] == tick["required_confirmation"] == "确认启用"
+    assert resume["public_delivery_blocked"] and tick["public_delivery_blocked"]
+    assert tick["skipped"] and not resume["actions"] and not tick["actions"]
+    assert cli.command_grokbot_status(args, paths)["activation_required"] is True
+    assert config["state"] == "validated"
+
+
 def test_grokbot_resume_does_not_report_a_verified_task_or_edit_existing_debug_settings(
     tmp_path, monkeypatch
 ):

@@ -9,6 +9,7 @@
     "delivery_acceptance": ["people-tracking-feishu", "grokbot-delivery-check", "--json"],
     "runtime_readback": ["people-tracking-feishu", "grokbot-status", "--json"],
     "github_write_receipt": ["people-tracking-feishu", "operations", "verify-github", "--json"],
+    "validated_activation": "When deployment returns activation_required=true, retain the existing configuration and use activation_argv only after the explicit enable confirmation; verify the same routine and bound roots.",
     "operations": ["people-tracking-feishu", "operations", "actions", "--json"],
     "operations_repository": "Davidjohns142857/people-tracking-ops",
     "preserve_existing_routine": true

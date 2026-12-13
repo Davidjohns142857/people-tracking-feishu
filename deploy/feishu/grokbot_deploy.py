@@ -76,7 +76,7 @@ def deploy(args) -> dict:
     python = sys.executable
     version = (RELEASE / "VERSION").read_text(encoding="utf-8").strip()
     flags = ["--home", str(args.install_home.resolve()), "--python", python, "--runtime-mode", "grokbot",
-             "--upgrade", "--grokbot-runtime-migration", "--config-root", str(config_root),
+             "--grokbot-runtime-migration", "--config-root", str(config_root),
              "--state-root", str(state_root)]
     if args.skill_root:
         flags.extend(["--grokbot-skill-root", str(args.skill_root.resolve())])
@@ -98,6 +98,12 @@ def deploy(args) -> dict:
                 return previous
             if previous["phase"] == "applying":
                 raise RuntimeError("prior install was interrupted; verify live install receipt before any retry")
+        existing_config = config.read_bytes()
+        payload = json.loads(existing_config)
+        configuration_state = payload.get("state") if isinstance(payload, dict) else None
+        if configuration_state not in {"enabled", "validated"}:
+            raise ValueError("Grokbot migration requires an existing enabled or validated configuration")
+        installer.append("--upgrade" if configuration_state == "enabled" else "--grokbot-adopt-validated")
         _call([python, "-B", str(RELEASE / "verify_release.py")], root / "manifest.json")
         for mode in ("doctor", "dry-run"):
             result = _call([*installer, "--" + mode], root / (mode + ".json"))
@@ -105,20 +111,29 @@ def deploy(args) -> dict:
                 raise RuntimeError(f"{mode} is blocked; inspect the private install plan")
         record = {"ok": True, "phase": "prepared", "binding": binding,
                   "routine_evidence": routine["evidence_ref"], "scope": "readback and isolated compatibility",
+                  "configuration_state": configuration_state, "activation_required": configuration_state == "validated",
                   "prepared_at": datetime.now(timezone.utc).isoformat(), "production_verified": False}
         _save(record_file, record)
         if not args.apply:
             return record
-        preserved_config = config.read_bytes()
+        if config.read_bytes() != existing_config:
+            raise RuntimeError("existing Grokbot configuration changed during installation planning")
         backup = root / "backup"
         _backup(database, config, backup)
         _save(record_file, {**record, "phase": "applying", "backup": str(backup)})
         result = _call([*installer, "--apply"], root / "install.json")["result"]
         installed = result["state"]
-        if not result["installed"] or installed["version"] != version or config.read_bytes() != preserved_config:
+        if not result["installed"] or installed["version"] != version or config.read_bytes() != existing_config:
             raise RuntimeError("install receipt or preserved configuration failed validation")
-        record.update(phase="applied", scope="installed; existing scheduled run still needs validation",
+        activation_required = record["activation_required"]
+        if result.get("activation_required", False) != activation_required or (
+            activation_required and (result.get("resume_argv") or not result.get("activation_argv"))
+        ):
+            raise RuntimeError("installation activation receipt does not match the preflight")
+        record.update(phase="applied", scope=("installed; confirmed activation still required"
+                                             if activation_required else "installed; existing scheduled run still needs validation"),
                       backup=str(backup), launcher=installed["launcher"], release_dir=installed["release"],
+                      activation_argv=result.get("activation_argv"),
                       resume_argv=result["resume_argv"], post_install_checks={
                           "runtime_readback": [installed["launcher"], "grokbot-status", "--json"],
                           "github_write_receipt": [installed["launcher"], "operations", "verify-github", "--json"],

@@ -1687,7 +1687,7 @@ def command_onboarding(args: argparse.Namespace, paths: RuntimePaths) -> dict[st
             raise ValueError(f"enable requires --confirmation {ENABLE_PHRASE}")
         if not config or config.get("state") != "validated":
             raise ValueError("configuration must be validated by source-probe first")
-        scheduler = _install_configured_scheduler(config, args) if args.register_schedule else None
+        scheduler = _install_configured_scheduler(config, args, paths) if args.register_schedule else None
         enabled = mark_state(paths, config, "enabled")
         return {
             "state": "enabled",
@@ -1739,6 +1739,7 @@ def _audience_output_config(config: dict[str, Any], audience: str) -> dict[str, 
 def _install_configured_scheduler(
     config: dict[str, Any],
     args: argparse.Namespace,
+    paths: RuntimePaths,
 ) -> dict[str, Any]:
     launcher = Path(
         getattr(args, "launcher", None)
@@ -1747,7 +1748,6 @@ def _install_configured_scheduler(
     ).expanduser().resolve()
     mode = _runtime_mode(config)
     if mode == "grokbot":
-        paths = RuntimePaths.discover()
         return grokbot_handoff(launcher, config_root=paths.config_root, state_root=paths.state_root)
     if mode == "openclaw":
         return _register_openclaw_scheduler(
@@ -2936,7 +2936,7 @@ def command_bootstrap(args: argparse.Namespace, paths: RuntimePaths) -> dict[str
             state.close()
 
     if not args.skip_schedule and not progress.get("scheduler_registered"):
-        scheduler = _install_configured_scheduler(config, args)
+        scheduler = _install_configured_scheduler(config, args, paths)
         progress["scheduler"] = scheduler
         progress["scheduler_registered"] = runtime_mode == "openclaw"
     elif args.skip_schedule:
@@ -3772,10 +3772,17 @@ def command_debug_status(args: argparse.Namespace, paths: RuntimePaths) -> dict[
 
 def command_upgrade_resume(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
     config = load_config(paths)
+    mode = _runtime_mode(config)
     if config.get("state") != "enabled":
+        if mode == "grokbot" and config.get("state") == "validated":
+            return {
+                "status": "activation_required", "runtime_mode": mode,
+                "configuration_state": "validated", "public_delivery_blocked": True,
+                "required_confirmation": ENABLE_PHRASE, "actions": [],
+                "next": "Confirm activation of the existing configuration, then run bootstrap using the bound launcher",
+            }
         return {"status": "existing_configuration_inactive", "user_configuration_required": False,
                 "actions": []}
-    mode = _runtime_mode(config)
     state = PortableState(paths.database)
     try:
         now = datetime.now(timezone.utc)
@@ -3830,7 +3837,10 @@ def command_grokbot_status(args: argparse.Namespace, paths: RuntimePaths) -> dic
     """Summarize the exact bound runtime with read-only, roster-free evidence."""
     del args
     config = load_config(paths, required=False)
-    result = {"runtime_mode": _runtime_mode(config), "configuration": (config or {}).get("state", "missing"),
+    mode = _runtime_mode(config)
+    configuration = (config or {}).get("state", "missing")
+    result = {"runtime_mode": mode, "configuration": configuration,
+              "activation_required": mode == "grokbot" and configuration == "validated",
               "state": "missing", "last_scheduled_tick": None, "last_scan": None,
               "career_search": None, "weekly_career_coverage": None, "last_weekly": None}
     if not paths.database.is_file():
@@ -3972,9 +3982,12 @@ def _append_grokbot_operations(
 
 
 def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: dict) -> dict[str, Any]:
-    if config.get("state") != "enabled":
-        return {"skipped": True, "reason": "configuration is not enabled"}
     mode = _runtime_mode(config)
+    if config.get("state") != "enabled":
+        if mode == "grokbot" and config.get("state") == "validated":
+            return {"skipped": True, "status": "activation_required", "public_delivery_blocked": True,
+                    "required_confirmation": ENABLE_PHRASE, "actions": []}
+        return {"skipped": True, "reason": "configuration is not enabled"}
     if mode not in {"openclaw", "grokbot"}:
         state = PortableState(paths.database)
         try:
