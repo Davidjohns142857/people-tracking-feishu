@@ -47,9 +47,15 @@ from .ingest import (
 from .lark import LarkCli, LarkCliError, PINNED_LARK_CLI, first_value
 from .master import (
     PEOPLE_FIELD_SPECS,
+    PEOPLE_STANDARD_FIELD_NAMES,
     SOURCE_FIELD_SPECS,
+    SOURCE_STANDARD_FIELD_NAMES,
+    _resolve_field_mapping,
     create_master_base,
+    is_maintainer_column,
+    master_scalar_matches,
     master_schema,
+    preserve_master_cell,
     sync_visible_master,
     visible_records,
 )
@@ -165,6 +171,9 @@ def _bridge_write_contracts(content: Any) -> dict[str, dict[str, Any]]:
     return contracts
 
 
+_AUTHORITATIVE_PEOPLE_POLICY = "existing-roster-preservation-v1"
+
+
 def _new_bridge_request(
     paths: RuntimePaths,
     *,
@@ -201,6 +210,12 @@ def _new_bridge_request(
             "created_at": utc_now(),
             "status": "pending",
         }
+        if (
+            purpose == "master_sync"
+            and isinstance(request_content, dict)
+            and request_content.get("people_write_policy")
+        ):
+            request["people_write_policy"] = request_content["people_write_policy"]
         active.set_meta(f"bridge_request:{purpose}", request)
         return request
     finally:
@@ -311,6 +326,12 @@ def _validated_master_bridge_contract(
         state=state,
         consume=False,
     )
+    if (
+        _runtime_mode(config) == "grokbot"
+        and _authoritative_master(config)
+        and consumed.get("people_write_policy") != _AUTHORITATIVE_PEOPLE_POLICY
+    ):
+        raise ValueError("obsolete People write plan; regenerate from the live roster")
     if payload.get("schema_version") != consumed.get("schema_version"):
         raise ValueError("master bridge schema_version does not match the request")
     if payload.get("purpose") != "master_sync":
@@ -699,6 +720,21 @@ def _master_expected_refs(
     return refs
 
 
+def _grokbot_people_plan_metadata(
+    projected: list[dict[str, Any]], plan: list[dict[str, Any]]
+) -> dict[str, Any]:
+    updates = sum(bool(item["write_contract"]["machine_patch"]) for item in plan)
+    return {
+        "people_write_policy": _AUTHORITATIVE_PEOPLE_POLICY,
+        "people_write_summary": {
+            "existing_rows_to_update": updates,
+            "existing_rows_to_read_back_only": len(plan) - updates,
+            "excluded_projections": len(projected) - len(plan),
+            "creates": 0,
+        },
+    }
+
+
 def _master_bridge_result_contract(*, include_sources: bool) -> dict[str, Any]:
     tables = ["People"] + (["Sources"] if include_sources else [])
     return {
@@ -722,7 +758,7 @@ def _master_bridge_result_contract(*, include_sources: bool) -> dict[str, Any]:
                 "record_id": (
                     "actual stable Feishu record_id; must equal target_record_id when supplied"
                 ),
-                "operation": "exact write_contract.operation",
+                "operation": "exact write_contract.operation; empty update patch means read back only, with no write",
                 "target_record_id": "exact write_contract.target_record_id or null",
                 "contract_hash": "exact write_contract.contract_hash",
                 "machine_patch_hash": "exact write_contract.machine_patch_hash",
@@ -1019,6 +1055,7 @@ def _store_master_live_pre_read(
             "records": records,
             "captured_at": utc_now(),
             "snapshot_hash": _bridge_contract_hash(records),
+            "people_write_policy": _AUTHORITATIVE_PEOPLE_POLICY,
         },
     )
 
@@ -1029,9 +1066,12 @@ def _load_master_live_pre_read(
     base_token: str,
     people_table_id: str,
     sources_table_id: str | None,
+    require_current_policy: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     snapshot = state.get_meta("master_live_pre_read")
     if not isinstance(snapshot, dict) or snapshot.get("base_token") != base_token:
+        return {}
+    if require_current_policy and snapshot.get("people_write_policy") != _AUTHORITATIVE_PEOPLE_POLICY:
         return {}
     expected_ids = {
         "People": people_table_id,
@@ -1238,10 +1278,14 @@ def _bridge_safe_master_records(
     authoritative_source_ref: str | None = None,
     live_records: dict[str, list[dict[str, Any]]] | None = None,
     field_mapping: dict[str, Any] | None = None,
+    preserve_roster: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     output = json.loads(json.dumps(records, ensure_ascii=False))
+    if preserve_roster and "People" not in (live_records or {}):
+        raise ValueError("an authoritative People write plan requires a fresh complete live roster")
     live_by_table: dict[str, dict[str, dict[str, Any]]] = {}
     live_key_by_table: dict[str, dict[str, str]] = {}
+    live_columns_by_table: dict[str, dict[str, str]] = {}
     for table, table_records in (live_records or {}).items():
         indexed: dict[str, dict[str, Any]] = {}
         for record in table_records or []:
@@ -1254,21 +1298,23 @@ def _bridge_safe_master_records(
         live_by_table[table] = indexed
         specs = PEOPLE_FIELD_SPECS if table == "People" else SOURCE_FIELD_SPECS
         stable_semantic = "person_key" if table == "People" else "source_key"
-        available_fields = [
-            {"field_name": field_name}
-            for field_name in sorted(
-                {
-                    field_name
-                    for fields in indexed.values()
-                    for field_name in fields
-                },
-                key=str.casefold,
-            )
-        ]
-        stable_field = _semantic_field_name(
-            available_fields,
+        columns = sorted({column for row in indexed.values() for column in row})
+        live_columns = {_bridge_field_identity(column): column for column in columns}
+        if preserve_roster and len(live_columns) != len(columns):
+            raise ValueError(f"{table} live pre-read contains ambiguous field names")
+        if preserve_roster and table == "People":
+            _resolve_field_mapping(table, set(columns), field_mapping)
+        live_columns_by_table[table] = live_columns
+        stable_candidates = _bridge_field_candidates(
+            specs,
             _table_bridge_mapping(field_mapping, table),
-            stable_semantic,
+            [stable_semantic],
+            table=table,
+        )[stable_semantic]
+        stable_field = next(
+            (live_columns[_bridge_field_identity(name)] for name in stable_candidates
+             if _bridge_field_identity(name) in live_columns),
+            None,
         )
         stable_index: dict[str, str] = {}
         if stable_field:
@@ -1277,11 +1323,18 @@ def _bridge_safe_master_records(
                 if not value:
                     continue
                 if value in stable_index and stable_index[value] != record_id:
+                    if preserve_roster and table == "People":
+                        # Keep duplicate stable IDs out of fallback matching.
+                        # Only a verified Feishu record_id may bind these rows.
+                        stable_index[value] = ""
+                        continue
                     raise ValueError(
                         f"{table} live pre-read contains duplicate stable key: {value}"
                     )
                 stable_index[value] = record_id
         live_key_by_table[table] = stable_index
+    planned_people = []
+    target_counts: dict[str, int] = {}
     for item in output.get("People", []):
         entity_key = str(item.get("entity_key") or "")
         target_record_id = state.feishu_record_link(
@@ -1297,8 +1350,11 @@ def _bridge_safe_master_records(
             )
         if not target_record_id and stable_record_id:
             target_record_id = stable_record_id
+        if preserve_roster and target_record_id not in live_by_table["People"]:
+            continue
         if target_record_id:
             item["target_record_id"] = target_record_id
+            target_counts[target_record_id] = target_counts.get(target_record_id, 0) + 1
         authoritative_origin = bool(
             authoritative_roster
             and entity_key.startswith("review:")
@@ -1315,6 +1371,12 @@ def _bridge_safe_master_records(
                 f"authoritative review item points at the wrong Base row: {item['entity_key']}"
             )
         values = item.get("field_values") or {}
+        if preserve_roster:
+            if values.get("sync_status") == "已移除":
+                continue
+            # The authoritative roster owns its public identifier. The local
+            # person_key is only used to bind the Feishu record_id.
+            values.pop("person_key", None)
         if authoritative_origin:
             # Review state is an annotation on the original user row, not a new
             # row type.  The outcome still uses review:<issue_id> to establish
@@ -1332,7 +1394,13 @@ def _bridge_safe_master_records(
                 str(target_record_id or "")
             ),
             field_mapping=_table_bridge_mapping(field_mapping, "People"),
+            restrict_to_columns=live_columns_by_table["People"] if preserve_roster else None,
         )
+        planned_people.append(item)
+    if preserve_roster:
+        output["People"] = [
+            item for item in planned_people if target_counts[item["target_record_id"]] == 1
+        ]
     if sources_table_id:
         for item in output.get("Sources", []):
             entity_key = str(item.get("entity_key") or "")
@@ -1414,12 +1482,15 @@ def _bridge_field_candidates(
     specs: dict[str, dict[str, Any]],
     mapping: dict[str, Any],
     semantics: list[str],
+    *,
+    table: str,
 ) -> dict[str, list[str]]:
     output: dict[str, list[str]] = {}
     for semantic in semantics:
         spec = specs[semantic]
         candidates = [
             str(mapping.get(semantic) or "").strip(),
+            (PEOPLE_STANDARD_FIELD_NAMES if table == "People" else SOURCE_STANDARD_FIELD_NAMES).get(semantic, ""),
             str(spec.get("field_name") or "").strip(),
             *(str(value).strip() for value in spec.get("aliases") or ()),
         ]
@@ -1443,6 +1514,7 @@ def _attach_bridge_write_contract(
     values: dict[str, Any],
     live_fields: dict[str, Any] | None,
     field_mapping: dict[str, Any],
+    restrict_to_columns: dict[str, str] | None = None,
 ) -> None:
     """Replace an unsafe desired row with a machine-only verified write plan."""
 
@@ -1479,12 +1551,43 @@ def _attach_bridge_write_contract(
         if not target_record_id
         else {}
     )
-    machine_candidates = _bridge_field_candidates(
-        specs, field_mapping, sorted(machine_patch)
+    resolved_candidates = _bridge_field_candidates(
+        specs, field_mapping, sorted(machine_patch), table=table
     )
+    machine_candidates = {}
+    for semantic, candidates in resolved_candidates.items():
+        if any(is_maintainer_column(name) for name in candidates):
+            machine_patch.pop(semantic)
+            continue
+        if restrict_to_columns is not None:
+            actual = next(
+                (restrict_to_columns[_bridge_field_identity(name)] for name in candidates
+                 if _bridge_field_identity(name) in restrict_to_columns),
+                None,
+            )
+            candidates = [actual] if actual else []
+        candidate_names = {_bridge_field_identity(name) for name in candidates}
+        protected = any(
+            preserve_master_cell(semantic, name, current, existing=True)
+            for name, current in (live_fields or {}).items()
+            if _bridge_field_identity(name) in candidate_names
+        )
+        if not candidates or protected:
+            machine_patch.pop(semantic)
+            continue
+        if restrict_to_columns is not None and master_scalar_matches(
+            (live_fields or {}).get(candidates[0]), machine_patch[semantic]
+        ):
+            machine_patch.pop(semantic)
+            continue
+        machine_candidates[semantic] = candidates
     human_candidates = _bridge_field_candidates(
-        specs, field_mapping, human_allowlist
+        specs, field_mapping, human_allowlist, table=table
     )
+    create_human_fields = {
+        semantic: value for semantic, value in create_human_fields.items()
+        if not any(is_maintainer_column(name) for name in human_candidates[semantic])
+    }
     machine_candidate_ids = {
         _bridge_field_identity(name)
         for candidates in machine_candidates.values()
@@ -2557,28 +2660,35 @@ def command_sync(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any
                 bridge_root = paths.state_root / "bridge"
                 bridge_root.mkdir(parents=True, exist_ok=True, mode=0o700)
                 bridge_file = bridge_root / "master-sync.json"
+                preserve_roster = _runtime_mode(config) == "grokbot"
+                people_table = str(master.get("people_table_id") or master.get("people_table_name") or "")
+                sources_table = master.get("sources_table_id") or master.get("sources_table_name")
+                if preserve_roster and "People" not in live_master_records:
+                    live_master_records = _load_master_live_pre_read(
+                        state,
+                        base_token=str(master.get("base_token") or ""),
+                        people_table_id=people_table,
+                        sources_table_id=str(sources_table) if sources_table else None,
+                        require_current_policy=True,
+                    )
+                projected = visible_records(state)
                 records = _bridge_safe_master_records(
                     state,
-                    visible_records(state),
+                    projected,
                     authoritative_roster=True,
                     base_token=str(master.get("base_token") or ""),
-                    people_table_id=str(
-                        master.get("people_table_id")
-                        or master.get("people_table_name")
-                        or ""
-                    ),
-                    sources_table_id=(
-                        str(master.get("sources_table_id") or master.get("sources_table_name"))
-                        if master.get("sources_table_id") or master.get("sources_table_name")
-                        else None
-                    ),
+                    people_table_id=people_table,
+                    sources_table_id=str(sources_table) if sources_table else None,
                     authoritative_source_ref=authoritative_source_ref,
                     live_records=live_master_records,
                     field_mapping={"People": config.get("field_mapping") or {}},
+                    preserve_roster=preserve_roster,
                 )
-                include_sources = bool(
-                    master.get("sources_table_id") or master.get("sources_table_name")
+                people_policy = (
+                    _grokbot_people_plan_metadata(projected["People"], records["People"])
+                    if preserve_roster else {}
                 )
+                include_sources = bool(sources_table)
                 request = _new_bridge_request(
                     paths,
                     purpose="master_sync",
@@ -2598,6 +2708,7 @@ def command_sync(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any
                         "batch_policy": "preflight every row before any write; abort the whole batch on mismatch",
                         "write_policy": "read-before-write; preserve human fields; no row deletion",
                         "authoritative_roster": True,
+                        **people_policy,
                         "result_contract": _master_bridge_result_contract(
                             include_sources=include_sources
                         ),
@@ -2625,6 +2736,7 @@ def command_sync(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any
                         ),
                         "write_policy": "read-before-write; preserve human fields; no row deletion",
                         "authoritative_roster": True,
+                        **people_policy,
                         **_bridge_public_fields(request),
                         "synthetic": False,
                         "contains_secrets": False,
@@ -2634,6 +2746,7 @@ def command_sync(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any
                     "adapter": "agent_tool_bridge",
                     "operation": "sync_existing_master_base",
                     "payload_file": str(bridge_file),
+                    **people_policy,
                     **_bridge_public_fields(request),
                     "next": "submit --master-bridge-results with actual Base/table IDs",
                 }
@@ -2815,7 +2928,27 @@ def command_bootstrap(args: argparse.Namespace, paths: RuntimePaths) -> dict[str
     progress["updated_at"] = utc_now()
     _set_bootstrap_state(paths, progress)
 
-    if not progress.get("source_import_completed"):
+    master = _authoritative_master(config)
+    refresh_roster_before_master = False
+    if (
+        runtime_mode == "grokbot"
+        and master
+        and progress.get("source_import_completed")
+        and not progress.get("master_database_completed")
+        and not args.master_bridge_results
+    ):
+        state = PortableState(paths.database)
+        try:
+            refresh_roster_before_master = "People" not in _load_master_live_pre_read(
+                state,
+                base_token=str(master.get("base_token") or ""),
+                people_table_id=str(master.get("people_table_id") or ""),
+                sources_table_id=master.get("sources_table_id"),
+                require_current_policy=True,
+            )
+        finally:
+            state.close()
+    if not progress.get("source_import_completed") or refresh_roster_before_master:
         sync_result = command_sync(
             _bootstrap_sync_args(args, bridge_input=args.source_bridge_input),
             paths,
@@ -3651,15 +3784,18 @@ def _sync_or_queue_visible_master(
             available_fields=available_fields,
             authoritative_roster=authoritative_roster,
         )
+    preserve_roster = authoritative_roster and _runtime_mode(config) == "grokbot"
     live_records = _load_master_live_pre_read(
         state,
         base_token=base_token,
         people_table_id=people_table,
         sources_table_id=sources_table,
+        require_current_policy=preserve_roster,
     )
+    projected = visible_records(state)
     records = _bridge_safe_master_records(
         state,
-        visible_records(state),
+        projected,
         authoritative_roster=authoritative_roster,
         base_token=base_token,
         people_table_id=people_table,
@@ -3667,13 +3803,18 @@ def _sync_or_queue_visible_master(
         authoritative_source_ref=str(master.get("authoritative_source_ref") or "") or None,
         live_records=live_records,
         field_mapping={"People": config.get("field_mapping") or {}},
+        preserve_roster=preserve_roster,
     )
-    if authoritative_roster:
+    if authoritative_roster and not preserve_roster:
         records["People"] = [
             item
             for item in records["People"]
             if (item.get("field_values") or {}).get("sync_status") != "已移除"
         ]
+    people_policy = (
+        _grokbot_people_plan_metadata(projected["People"], records["People"])
+        if preserve_roster else {}
+    )
     include_sources = bool(sources_table)
     request = _new_bridge_request(
         paths,
@@ -3689,6 +3830,7 @@ def _sync_or_queue_visible_master(
             },
             "field_mapping": {"People": config.get("field_mapping") or {}},
             "authoritative_roster": authoritative_roster,
+            **people_policy,
             "write_protocol": "machine-fields-verified-v1",
             "batch_policy": "preflight every row before any write; abort the whole batch on mismatch",
             "write_policy": "read-before-write; preserve human fields; no row deletion",
@@ -3712,6 +3854,7 @@ def _sync_or_queue_visible_master(
             },
             "field_mapping": {"People": config.get("field_mapping") or {}},
             "authoritative_roster": authoritative_roster,
+            **people_policy,
             "write_protocol": "machine-fields-verified-v1",
             "batch_policy": "preflight every row before any write; abort the whole batch on mismatch",
             "required_readback": [
@@ -3730,6 +3873,7 @@ def _sync_or_queue_visible_master(
         "adapter": "agent_tool_bridge",
         "operation": "sync_existing_master_base",
         "payload_file": str(bridge_file),
+        **people_policy,
         **_bridge_public_fields(request),
         "next": "sync every expected ref and submit --master-bridge-results",
     }
@@ -4063,6 +4207,19 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
         pending_source_bridge = schedule_state.get_meta("bridge_request:source_sync")
         pending_master_bridge = schedule_state.get_meta("bridge_request:master_sync")
         roster_checkpoint = schedule_state.get_meta("scheduler_roster_checkpoint")
+        if (
+            mode == "grokbot"
+            and _authoritative_master(config)
+            and isinstance(pending_master_bridge, dict)
+            and pending_master_bridge.get("status") == "pending"
+            and pending_master_bridge.get("people_write_policy") != _AUTHORITATIVE_PEOPLE_POLICY
+        ):
+            schedule_state.set_meta(
+                "bridge_request:master_sync",
+                {**pending_master_bridge, "status": "superseded"},
+            )
+            pending_master_bridge = None
+            roster_checkpoint = None
     finally:
         schedule_state.close()
     bridge_already_pending = (
