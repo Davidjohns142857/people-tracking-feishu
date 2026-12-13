@@ -10,12 +10,14 @@ from urllib.parse import urlsplit
 
 from .config import RuntimePaths, secure_write_json
 from .reporting import (
+    _career_payload,
     _contains_instruction_like_text,
     _markdown_plain_text,
     _validate_public_text,
     career_timing_label,
     markdown_http_url,
     validate_career_summary,
+    weekly_career_coverage_note,
 )
 from .state import PortableState
 
@@ -34,7 +36,7 @@ def _hash(value: Any) -> str:
 
 def is_publication(event: dict[str, Any]) -> bool:
     p = event["payload"]
-    if _is_career(event):
+    if _career_payload(p):
         return False
     if (p.get("material_fact") or {}).get("family") not in {None, "unclassified"}:
         return False
@@ -44,15 +46,6 @@ def is_publication(event: dict[str, Any]) -> bool:
         p.get("change_type", "")
     ).casefold().startswith(
         "publication"
-    )
-
-
-def _is_career(event: dict[str, Any]) -> bool:
-    payload = event["payload"]
-    change_type = str(payload.get("change_type", "")).casefold()
-    return payload.get("source_kind") == "career_search" or change_type.startswith(
-        ("position_", "affiliation_", "career_", "founded_company",
-         "joined_company", "role_change", "left_company")
     )
 
 
@@ -216,7 +209,11 @@ def apply_editorial_review(
 
 
 def render_tiered_message(
-    events: list[dict[str, Any]], items: list[dict[str, Any]], doc_url: str
+    events: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+    doc_url: str,
+    *,
+    career_coverage_complete: bool | None = None,
 ) -> str:
     """Budget whole rows and the footer independently; never cut a Markdown URL."""
     footer = f"[完整人员跟踪报告]({markdown_http_url(doc_url)})"
@@ -226,7 +223,7 @@ def render_tiered_message(
     ranked = sorted(
         items,
         key=lambda i: (
-            not _is_career(by_id[i["event_id"]]),
+            not _career_payload(by_id[i["event_id"]]["payload"]),
             (by_id[i["event_id"]]["payload"].get("material_fact") or {}).get("family") != "finance",
             -i["importance"], i["event_id"],
         ),
@@ -234,6 +231,9 @@ def render_tiered_message(
     nonpapers = [i for i in ranked if not is_publication(by_id[i["event_id"]])]
     papers = [i for i in ranked if is_publication(by_id[i["event_id"]])]
     lines = ["**本周人员动态**"]
+    note = weekly_career_coverage_note(events, career_coverage_complete)
+    if note:
+        lines.append(note)
     budget = MAX_MESSAGE_CHARS - len(footer) - 4
 
     person_limit = 24

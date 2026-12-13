@@ -81,6 +81,8 @@ def test_grokbot_tick_surfaces_operations_and_keeps_regular_diagnostics_local(
 
     monkeypatch.setattr(cli, "deliver_developer_digest", deliver_developer)
     monkeypatch.setattr(cli.operations, "observe_tick", operations_tick)
+    monkeypatch.setattr(cli.operations, "auto_flush_github",
+                        lambda root: {"status": "pending", "reason": "github_cli_unavailable"})
     result = cli.command_schedule_tick(
         argparse.Namespace(
             lark_cli=None, grokbot_task_id="original-task",
@@ -91,7 +93,10 @@ def test_grokbot_tick_surfaces_operations_and_keeps_regular_diagnostics_local(
     assert not result.get("agent_turn_required")
     assert result["grokbot_host"]["task_id"] == "original-task"
     assert result["grokbot_host"]["provenance"] == "host_attestation"
-    assert result["operations"] == {"status": "queued"}
+    assert result["operations"] == {"status": "queued", "github_delivery": {
+        "status": "pending", "reason": "github_cli_unavailable",
+    }}
+    assert result["weekly_career_coverage"]["status"] in {"no_eligible", "unverified"}
     assert {"operation": "operations_github_issue"} in result["actions"]
     assert observed["scheduled_developer"] == {"local_markdown": {"enabled": True}}
     assert observed["ops"] == (
@@ -102,8 +107,33 @@ def test_grokbot_tick_surfaces_operations_and_keeps_regular_diagnostics_local(
     state = PortableState(paths.database)
     try:
         assert state.get_meta("last_grokbot_tick")["run_id"] == "natural-run-opaque"
+        assert state.get_meta("last_grokbot_scheduled_tick")["run_id"] == "natural-run-opaque"
     finally:
         state.close()
+
+
+def test_weekly_career_coverage_requires_this_cutoff_and_completed_receipts():
+    progress = {"eligible_count": 3, "completed_count": 2, "pending_count": 0, "skipped_count": 1,
+                "final_cutoff_at": "2026-12-13T17:00:00+08:00", "coverage_through": "2026-12-13T09:00:00Z"}
+    assert cli._weekly_career_coverage(progress)["status"] == "complete"
+    assert cli._weekly_career_coverage({**progress, "coverage_through": "2026-12-13T08:59:00Z"})["status"] == "partial"
+    assert cli._weekly_career_coverage({**progress, "completed_count": 1, "pending_count": 1})["status"] == "partial"
+    assert cli._weekly_career_coverage({**progress, "completed_count": 0})["status"] == "unverified"
+    assert cli._weekly_career_coverage({"completed_count": 2})["status"] == "unverified"
+
+
+def test_status_readback_excludes_host_ids_and_observes_exact_state_root(tmp_path, monkeypatch):
+    state, paths, config = runtime(tmp_path)
+    state.set_meta("last_grokbot_scheduled_tick", {"run_id": "internal-id", "task_id": "secret-task",
+                   "trigger": "scheduled", "started_at": "2026-12-13T08:00:00Z", "provenance": "host_attestation"})
+    state.close()
+    config["runtime"] = {"mode": "grokbot"}
+    monkeypatch.setattr(cli, "load_config", lambda *_args, **_kwargs: config)
+    result = cli.command_grokbot_status(None, paths)
+    assert result["runtime_mode"] == "grokbot" and result["state"] == "present"
+    assert result["tracked_people"] == 0
+    assert result["last_scheduled_tick"]["trigger"] == "scheduled"
+    assert "internal-id" not in json.dumps(result) and "secret-task" not in json.dumps(result)
 
 
 def test_grokbot_resume_does_not_report_a_verified_task_or_edit_existing_debug_settings(

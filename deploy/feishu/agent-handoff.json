@@ -7,6 +7,8 @@
     "deploy": ["python3", "-B", "grokbot_deploy.py"],
     "control_acceptance": ["people-tracking-feishu", "grokbot-acceptance", "--json"],
     "delivery_acceptance": ["people-tracking-feishu", "grokbot-delivery-check", "--json"],
+    "runtime_readback": ["people-tracking-feishu", "grokbot-status", "--json"],
+    "github_write_receipt": ["people-tracking-feishu", "operations", "verify-github", "--json"],
     "operations": ["people-tracking-feishu", "operations", "actions", "--json"],
     "operations_repository": "Davidjohns142857/people-tracking-ops",
     "preserve_existing_routine": true

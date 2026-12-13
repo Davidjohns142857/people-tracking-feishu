@@ -1935,8 +1935,29 @@ def apply_agent_review_decisions(
     }
 
 
-def render_public_report(window: ReportWindow, events: list[dict[str, Any]]) -> str:
+def weekly_career_coverage_note(
+    events: list[dict[str, Any]], career_coverage_complete: bool | None
+) -> str | None:
+    if career_coverage_complete is None or any(
+        _career_payload(event["payload"]) for event in events
+    ):
+        return None
+    if career_coverage_complete:
+        return "**创业与任职**｜本期既定范围的公开职业检索已完成，暂无已核实条目。"
+    return "**创业与任职**｜本期暂无已核实条目，公开职业检索覆盖尚未证实完整。"
+
+
+def render_public_report(
+    window: ReportWindow,
+    events: list[dict[str, Any]],
+    *,
+    career_coverage_complete: bool | None = None,
+) -> str:
     lines = [f"# {window.title}", "", f"- 信息时间窗：{window.start} → {window.end}", ""]
+    if window.output_kind == "weekly":
+        note = weekly_career_coverage_note(events, career_coverage_complete)
+        if note:
+            lines.extend([note, ""])
     if not events:
         lines.extend(["本期暂无已审核入报的人员动态。", ""])
         return "\n".join(lines)
