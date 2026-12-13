@@ -708,7 +708,6 @@ def test_openclaw_review_annotation_targets_original_row_without_retyping_it(
     person_item = safe["People"][0]
     assert person_item["target_record_id"] == "rec_person"
     assert person_item["field_values"] == {
-        "person_key": "person_1",
         "record_type": "人员",
         "sync_status": "正常",
     }
@@ -1135,6 +1134,91 @@ def test_claude_bootstrap_requires_explicit_interactive_only_acknowledgement(
     assert result["public_delivery_blocked"] is True
     assert "--skip-schedule" in result["next"]
     assert not paths.database.exists()
+
+
+def test_grokbot_bootstrap_regenerates_a_legacy_master_plan_before_enabling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _paths(tmp_path)
+    config = _enabled_config(runtime="grokbot")
+    config["state"] = "validated"
+    secure_write_json(paths.config_file, config)
+    cli_module._set_bootstrap_state(paths, {"source_import_completed": True})
+    args = argparse.Namespace(
+        confirmation="确认启用", skip_schedule=True, lark_cli=None, launcher=None,
+        source_bridge_input=None, anchor_bridge_input=None, master_bridge_results=None,
+    )
+    row_fields = {
+        "Person Key": "original-identifier", "Record Type": "人员", "Name": "Fixture Person",
+        "Homepage": "https://example.org/fixture", "Tracking Status": "已暂停",
+        "Review Detail": "Existing review", "维护者": "Owner", "Sync Status": "旧状态",
+    }
+    rows = [{"record_id": "rec_fixture", "fields": row_fields}]
+    state = PortableState(paths.database)
+    try:
+        # A current-looking .8 pre-read must not keep the old plan alive.
+        state.set_meta("master_live_pre_read", {
+            "base_token": "bas_master", "table_ids": {"People": "tbl_people"},
+            "records": {"People": rows}, "captured_at": cli_module.utc_now(),
+            "snapshot_hash": cli_module._bridge_contract_hash({"People": rows}),
+        })
+        old = _new_bridge_request(
+            paths, purpose="master_sync", expected_refs=["table:People"],
+            request_content={"operation": "sync_existing_master_base", "records": {"People": []}},
+            state=state,
+        )
+    finally:
+        state.close()
+    response = command_bootstrap(args, paths)
+    assert response["status"] == "waiting_for_source_bridge"
+    state = PortableState(paths.database)
+    try:
+        request = state.get_meta("bridge_request:source_sync")
+    finally:
+        state.close()
+    src_result = tmp_path / "source-result.json"
+    secure_write_json(src_result, {
+        **cli_module._bridge_public_fields(request), "all_ok": True,
+        "sources": [{
+            "source_ref": config["master_database"]["authoritative_source_ref"],
+            "source_complete": True, "base_token": "bas_master",
+            "table_id": "tbl_people", "schema_fields": list(row_fields),
+            "payload": {"records": rows},
+        }],
+    })
+    args.source_bridge_input = src_result
+    response = command_bootstrap(args, paths)
+    assert response["status"] == "waiting_for_master_bridge"
+    action = response["actions"][0]
+    assert action["people_write_summary"] == {
+        "existing_rows_to_update": 1, "existing_rows_to_read_back_only": 0,
+        "excluded_projections": 0, "creates": 0,
+    }
+    current = cli_module.load_config(paths)
+    assert current["state"] == "validated"
+    state = PortableState(paths.database)
+    try:
+        request = state.get_meta("bridge_request:master_sync")
+        assert request["bridge_nonce"] != old["bridge_nonce"]
+        ref, contract = next(iter(request["expected_writes"].items()))
+        assert contract["machine_patch"] == {"sync_status": "有效"}
+    finally:
+        state.close()
+
+    args.source_bridge_input = None
+    args.master_bridge_results = tmp_path / "master-result.json"
+    outcome = _verified_outcome(request, ref.removeprefix("People:"), "rec_fixture")
+    secure_write_json(args.master_bridge_results, _master_result_payload(old, outcomes=[]))
+    with pytest.raises(ValueError, match="nonce"):
+        command_bootstrap(args, paths)
+    assert cli_module.load_config(paths)["state"] == "validated"
+
+    secure_write_json(args.master_bridge_results, _master_result_payload(request, outcomes=[outcome]))
+    monkeypatch.setattr(cli_module, "scan_due", lambda *a, **kw: {
+        "tracker_run_id": "fixture", "metrics": {}, "validation": {"passed": True},
+    })
+    assert command_bootstrap(args, paths)["status"] == "ready"
+    assert cli_module.load_config(paths)["state"] == "enabled"
 
 
 def test_openclaw_scheduler_resumes_checkpoint_and_blocks_public_until_master_applied(

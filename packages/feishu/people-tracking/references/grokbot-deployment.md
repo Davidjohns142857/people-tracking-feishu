@@ -35,6 +35,12 @@ python3 -B grokbot_deploy.py --config-root EXISTING_CONFIG --state-root EXISTING
    名单数、最后定时和抓取、职业覆盖、周报及投递证据。用实际发送的报告窗口和回执核对。遇到临时
    `people.json`、arXiv 或其他聚合输出时分别记录其生成入口和覆盖，保留正式账本原进度。
 
+既有人才库同步只执行新版重新生成的 `existing-roster-preservation-v1` 计划。重新完整分页读回权威表，
+用已绑定的飞书记录 ID 或唯一键指定既有行。保留原人员编号、非空审核说明和暂停状态，跳过「维护者」。
+无法唯一绑定的人员保留本地核查，已有权威表禁止自动建人员行。空差量只读回，禁止发送空更新。
+实际写入前核对全部行的原值和字段映射，若任一行与预读不同，重新生成整批计划。
+旧版 `master-sync.json` 和旧回填文件不执行、不补造。
+
 ## 2. 原任务每次如何执行
 
 1. 以实际运行历史传入 `schedule-tick --grokbot-task-id ID --grokbot-run-id RUN --grokbot-trigger scheduled --json`。

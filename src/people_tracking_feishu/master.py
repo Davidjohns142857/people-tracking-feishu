@@ -113,7 +113,7 @@ PEOPLE_FIELD_SPECS: dict[str, dict[str, Any]] = {
         "field_name": "Managed By",
         "type": 1,
         "owner": "machine",
-        "aliases": ("维护者",),
+        "aliases": (),
     },
 }
 
@@ -219,7 +219,7 @@ SOURCE_FIELD_SPECS: dict[str, dict[str, Any]] = {
         "field_name": "Managed By",
         "type": 1,
         "owner": "machine",
-        "aliases": ("维护者",),
+        "aliases": (),
     },
 }
 
@@ -877,6 +877,10 @@ def _physical_field_identity(value: str) -> str:
     return re.sub(r"\s+", " ", normalized)
 
 
+def is_maintainer_column(field_name: str) -> bool:
+    return _physical_field_identity(field_name) == "维护者"
+
+
 def _validate_mapping_ownership(table: str, mapping: dict[str, str]) -> None:
     """Fail closed if any two semantics share one physical column."""
 
@@ -936,6 +940,8 @@ def _resolve_field_mapping(
     resolved: dict[str, str] = {}
     for semantic, spec in specs.items():
         target = explicit.get(semantic)
+        if target and spec["owner"] == "machine" and is_maintainer_column(target):
+            continue
         aliases = tuple(
             dict.fromkeys(
                 value
@@ -989,6 +995,37 @@ def _is_empty(value: Any) -> bool:
     return value in (None, "", [])
 
 
+def master_scalar_matches(current: Any, desired: Any) -> bool:
+    """Compare Feishu's text/selection representations for scalar fields."""
+    current_value = _comparable(current)
+    desired_value = _comparable(desired)
+    if not isinstance(desired, (dict, list)) and isinstance(current_value, list):
+        if not current_value:
+            current_value = ""
+        elif len(current_value) == 1:
+            current_value = current_value[0]
+    return current_value == desired_value
+
+
+def preserve_master_cell(
+    semantic: str, field_name: str, current: Any, *, existing: bool
+) -> bool:
+    if is_maintainer_column(field_name):
+        return True
+    if not existing:
+        return False
+    value = _comparable(current)
+    if semantic in {"person_key", "review_detail"}:
+        return value not in ("", [], {})
+    return semantic == "tracking_status" and _is_paused(current)
+
+
+def _is_paused(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_is_paused(item) for item in value)
+    return str(_comparable(value)).casefold() in {"已暂停", "暂停", "paused", "suspended"}
+
+
 def _is_removed(value: Any) -> bool:
     return str(_comparable(value)).casefold() in {
         "removed", "deleted", "retired", "已移除", "已删除", "已退役"
@@ -1029,11 +1066,13 @@ def _item_patch(
         target = mapping.get(semantic)
         if not spec or not target:
             continue
+        current = (existing_fields or {}).get(target, "")
+        if preserve_master_cell(semantic, target, current, existing=not creating):
+            continue
         if creating:
             if not _is_empty(desired) or semantic in {"name", "person_key", "source_key"}:
                 patch[target] = desired
             continue
-        current = existing_fields.get(target, "")
         if spec["owner"] == "human":
             if not _is_empty(desired) and _comparable(current) != _comparable(desired):
                 human_differences.append(
@@ -1050,7 +1089,9 @@ def _item_patch(
                 patch[status_field] = "字段待确认"
             else:
                 patch.pop(status_field, None)
-        if detail_field:
+        if detail_field and not preserve_master_cell(
+            "review_detail", detail_field, existing_fields.get(detail_field), existing=True
+        ):
             desired_detail = "；".join(human_differences)[:1800]
             if _comparable(existing_fields.get(detail_field)) != desired_detail:
                 patch[detail_field] = desired_detail
@@ -1323,6 +1364,8 @@ def sync_visible_master(
                 target = explicit.get(semantic) or _standard_field_name(
                     table, semantic, spec
                 )
+                if is_maintainer_column(target):
+                    continue
                 change = _create_missing_field(
                     lark,
                     base_token=base_token,
@@ -1486,7 +1529,9 @@ def sync_visible_master(
                 patch[status_field] = "已移除"
             if table == "People" and mapping.get("tracking_status"):
                 field = mapping["tracking_status"]
-                if _comparable(row_fields.get(field)) != "已移除":
+                if _comparable(row_fields.get(field)) != "已移除" and not preserve_master_cell(
+                    "tracking_status", field, row_fields.get(field), existing=True
+                ):
                     patch[field] = "已移除"
             if table == "Sources":
                 for semantic, value in (

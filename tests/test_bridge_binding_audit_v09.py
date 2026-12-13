@@ -7,7 +7,9 @@ import pytest
 from people_tracking_feishu.cli import (
     _authoritative_bridge_binding,
     _bridge_safe_master_records,
+    _validated_master_bridge_contract,
 )
+from people_tracking_feishu import cli
 from people_tracking_feishu.state import PortableState
 
 
@@ -153,3 +155,75 @@ def test_openclaw_master_bridge_rejects_duplicate_live_stable_keys(
             )
     finally:
         state.close()
+
+
+def test_grokbot_authoritative_plan_preserves_existing_roster_at_production_scale(
+    tmp_path: Path,
+) -> None:
+    roster = []
+    projected = []
+    state = PortableState(tmp_path / "state.sqlite3")
+    try:
+        for index in range(1993):
+            key, record_id = f"internal-{index}", f"rec-{index}"
+            fields = {
+                "人员编号": f"original-{index}",
+                "审核说明": [{"text": "人工审核记录"}] if index < 509 else "",
+                "跟踪状态": {"name": "已暂停"} if index < 32 else "跟踪中",
+                "维护者": "人工维护",
+                "同步状态": "旧状态",
+            }
+            roster.append({"record_id": record_id, "fields": fields})
+            state.set_feishu_record_link(
+                entity_kind="person", entity_key=key, base_token="base",
+                table_id="people", record_id=record_id,
+            )
+            projected.append({
+                "entity_key": key,
+                "field_values": {
+                    "person_key": key, "review_detail": "系统建议",
+                    "tracking_status": "跟踪中", "managed_by": "people-tracking-feishu",
+                    "sync_status": "有效",
+                },
+            })
+        projected.extend({"entity_key": f"unbound-{i}"} for i in range(3))
+        records = {"People": projected, "Sources": []}
+        with pytest.raises(ValueError, match="fresh complete live roster"):
+            _bridge_safe_master_records(
+                state, records, authoritative_roster=True,
+                base_token="base", people_table_id="people", preserve_roster=True,
+            )
+        safe = _bridge_safe_master_records(
+            state, records, authoritative_roster=True, base_token="base",
+            people_table_id="people", live_records={"People": roster},
+            field_mapping={"People": {"managed_by": "维护者"}}, preserve_roster=True,
+        )
+    finally:
+        state.close()
+
+    assert len(safe["People"]) == 1993
+    for index, (item, before) in enumerate(zip(safe["People"], roster, strict=True)):
+        contract = item["write_contract"]
+        assert contract["expected_before_fields"]["fields"] == before["fields"]
+        assert contract["operation"] == "update"
+        assert contract["target_record_id"] == before["record_id"]
+        assert contract["machine_patch"] == (
+            {"sync_status": "有效"} if index < 509
+            else {"sync_status": "有效", "review_detail": "系统建议"}
+        )
+        assert all(
+            "维护者" not in candidates
+            for candidates in contract["machine_field_candidates"].values()
+        )
+
+
+def test_grokbot_authoritative_bridge_requires_a_regenerated_plan(monkeypatch) -> None:
+    monkeypatch.setattr(cli, "_validate_bridge_result", lambda *args, **kwargs: {})
+    config = {
+        **_config("https://synthetic.feishu.cn/base/bas_expected?table=tbl_expected"),
+        "runtime": {"mode": "grokbot"},
+    }
+    with pytest.raises(ValueError, match="obsolete People write plan"):
+        _validated_master_bridge_contract(
+            None, {"completed_refs": []}, config=config, state=None,
+        )
