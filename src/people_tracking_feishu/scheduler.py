@@ -61,6 +61,7 @@ Grokbot 使用现有 Routine 唤起有飞书连接能力的 Agent 回合，沿�
 本轮可从宿主运行记录取证时，把真实的 --grokbot-task-id、--grokbot-run-id 和 --grokbot-trigger（scheduled、manual、acceptance）附加到每次 schedule-tick，桥接续跑复用同一身份和触发类型。宿主不提供运行标识时保留缺项；CLI 中的运行标识只是宿主声明。
 读完整的 JSON envelope，即使 exit 3，按 data.actions 及其嵌套 public/developer 动作处理该轮授权的回填。public_delivery_blocked 可能只是等待某笔合规回填；以名单、扫描、审核、具体动作及目标状态判断是否可继续。没有固定或实际可核验的已配置目标，不使用对话默认目标。
 Grokbot 常规开发者报告保留在私有本地目录。运维动作按 Grokbot 运维契约处理，使用同一状态根的 launcher 回填；只对固定开发者目标投递获准的重要故障摘要。开发者回执不可替代控制页对账、真实宿主时间或飞书报告回执。
+升级或运维接入时在本 Routine 的执行身份运行 operations verify-github，保留实际 Issue 链接或明确失败阶段。日常 tick 在有待发送故障时优先尝试现有 GitHub CLI；仍返回的运维动作交宿主授权连接执行。以 CLI 周报 ledger、审核和飞书投递回执为出刊依据，临时快照、主页扫描数量和 arXiv 报告独立标注。
 """
     return {
         "status": "external_task_unverified",

@@ -1212,6 +1212,7 @@ def prepare_digest(
     output_kind: str,
     tracker_run_id: str | None = None,
     at: datetime | None = None,
+    career_coverage_complete: bool | None = None,
 ) -> dict[str, Any]:
     if config.get("state") != "enabled":
         raise ValueError("tracking is not enabled")
@@ -1250,7 +1251,16 @@ def prepare_digest(
             through=public_window.end, output_kind=output_kind
         )
     )
-    public_content = render_public_report(public_window, public_events)
+    frozen_career_coverage = None
+    if output_kind == "weekly":
+        coverage_key = "report_career_coverage:" + public_window.report_key
+        frozen_career_coverage = state.get_meta(coverage_key)
+        if not existing_public and frozen_career_coverage is None and career_coverage_complete is not None:
+            frozen_career_coverage = career_coverage_complete
+            state.set_meta(coverage_key, frozen_career_coverage)
+    public_content = render_public_report(
+        public_window, public_events, career_coverage_complete=frozen_career_coverage,
+    )
     report, report_path, report_ledger = _prepare_report_file(
         state,
         paths,
@@ -1316,6 +1326,7 @@ def prepare_digest(
         "report_ledger": report_ledger,
         "delivery": delivery,
         "events": public_events,
+        "career_coverage_complete": frozen_career_coverage,
         "stats": public_event_stats(public_events),
         "review_requests": {
             "path": str(review_path),
@@ -1466,7 +1477,10 @@ def _deliver_prepared(
             "delivery": state.delivery(key),
         }
     if tiered_weekly:
-        message_text = render_tiered_message(events, prepared["editorial_items"], str(doc_url))
+        message_text = render_tiered_message(
+            events, prepared["editorial_items"], str(doc_url),
+            career_coverage_complete=prepared.get("career_coverage_complete"),
+        )
     elif audience == "public":
         message_text = render_public_message(events, str(doc_url) if doc_url else None)
     else:
@@ -1534,6 +1548,7 @@ def deliver_digest(
     tracker_run_id: str | None = None,
     apply: bool,
     lark: LarkCli | None,
+    career_coverage_complete: bool | None = None,
 ) -> dict[str, Any]:
     prepared = prepare_digest(
         state,
@@ -1541,6 +1556,7 @@ def deliver_digest(
         config,
         output_kind=output_kind,
         tracker_run_id=tracker_run_id,
+        career_coverage_complete=career_coverage_complete,
     )
     if (
         output_kind == "weekly" and prepared["events"]

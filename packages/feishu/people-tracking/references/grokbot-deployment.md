@@ -27,6 +27,9 @@ python3 -B grokbot_deploy.py --config-root EXISTING_CONFIG --state-root EXISTING
    的入口与执行说明，并重新读出 ID、频率、时区和开关。保留原策略。若任务只能由用户授权维护，把准确任务、
    缺少的授权和应使用的入口合并汇报一次。更新期间保持一条正式任务。部署记录出现 `applying` 且无安装回执
    时，核对实际 launcher 和安装状态，避免把重发当恢复。回滚前对账实际飞书文档、消息和报告游标。
+5. 用同一执行身份执行部署回执的两项 `post_install_checks`。 `grokbot-status --json` 返回该状态根的脱敏
+   名单数、最后定时和抓取、职业覆盖、周报及投递证据。用实际发送的报告窗口和回执核对。遇到临时
+   `people.json`、arXiv 或其他聚合输出时分别记录其生成入口和覆盖，保留正式账本原进度。
 
 ## 2. 原任务每次如何执行
 
@@ -94,12 +97,18 @@ python3 -B grokbot_deploy.py --config-root EXISTING_CONFIG --state-root EXISTING
 登记安装通过、原任务自然触发、控制主页通过、隔离投递通过和正式周报首期实际回执，分别报告。
 当期按发现及确认进入报告，措辞保留生效日期原精度；来源公告和系统发现的时间分别记。首期尚未到期时，让原任务
 在下次到期按真实结果给出后续验收结论，勿以隔离模拟替代。
+新周报的职业覆盖在冻结时保存。职业栏没有已核实事实且覆盖不足时，周报注明还存在覆盖缺口。
+展开明细可从脱敏状态、职业检索和私有运维单回读。旧报告仍保留冻结内容。
 
 ## 5. 私有 GitHub 运维与重要飞书告警
 
 - 运维仓为 `Davidjohns142857/people-tracking-ops`。用 Grokbot 现有 GitHub 授权，权限限定目标仓 Issues
   写入和读取必要元数据。用 `operations flush-github --json` 尝试已登录的 GitHub CLI；宿主原生工具可消费
   `operations_github_issue`，其权限和私有性必须实际验证。无 GitHub 授权时保留待发送记录并集中报缺口。
+- 在部署时执行 `operations verify-github --json`。只有实际执行身份在私有仓写入并回读同一条验收 Issue 后
+  才确认权限。重复验收使用原单。403 表示 GitHub 拒绝当前操作，404 表示目标在当前身份不可访问或不存在；
+  具体处理也参考返回的阶段与授权结果。定时任务有待发故障时尝试有限时和退避的自动发送，仍未送达的
+  动作继续交给已授权的宿主原生 GitHub 工具。
 - 每个故障使用持久故障键，先查目标仓同一标记，调用 `operations claim` 后按动作执行并回填
   `operations apply --input FILE`。只能执行 `can_write=true` 的新写入。对提交结果未知状态先回读原对象。
   回执包使用 `{"schema":"people-tracking-operations-receipt-v1","receipts":[...]}`。GitHub 项含

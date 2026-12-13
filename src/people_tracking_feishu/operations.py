@@ -9,8 +9,9 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -36,9 +37,11 @@ FAULTS = {
     "control_homepage_failed": ("control", False, "控制主页验收失败"),
     "search_unavailable": ("search", False, "公开搜索未完成，保留未覆盖范围"),
     "source_read_unavailable": ("search", False, "公开来源原文未完成读取"),
+    "career_coverage_incomplete": ("search", False, "周报创业与任职检索覆盖未完成"),
     "review_apply_failed": ("review", False, "事实审核未成功回填"),
     "editorial_failed": ("report", False, "周报编排未完成"),
     "delivery_failed": ("delivery", True, "正式飞书周报投递失败"),
+    "github_transport_verification": ("verification", False, "GitHub 运维写入验收"),
 }
 _SOURCE_FAULTS = {
     "homepage": "homepage_degraded", "scholar": "scholar_degraded",
@@ -54,10 +57,16 @@ _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9._-]{0,9
 _KEY = re.compile(r"[0-9a-f]{32}\Z")
 _MAX_ACTIONS = 20
 _MAX_COUNT = 10_000_000
+_GITHUB_PROBE_CODE = "github_transport_verification"
+_GITHUB_AUTO_BACKOFF = timedelta(minutes=15)
 
 
 class GitHubUnavailable(Exception):
     """A safe, fixed reason code from the local GitHub adapter."""
+
+    def __init__(self, reason: str, http_status: int | None = None):
+        super().__init__(reason)
+        self.http_status = http_status
 
 
 class GitHubRejected(GitHubUnavailable):
@@ -171,10 +180,15 @@ def _recover(connection, code: str) -> int:
 def _event_faults(envelope: dict) -> dict[str, int | None]:
     """Project trusted local outcome fields into fixed categories, never arbitrary text."""
     command = envelope.get("command")
+    tick = _mapping(envelope.get("data", envelope))
     if envelope.get("ok") is False:
         code = _COMMAND_FAULTS.get(command) if isinstance(command, str) else None
-        return {code: None} if code else {}
-    tick = _mapping(envelope.get("data", envelope))
+        if code:
+            return {code: None}
+        if command != "schedule-tick":
+            return {}
+        if not isinstance(envelope.get("data"), dict):
+            return {"host_runtime_blocked": None}
     if command == "career-search-apply":
         if tick.get("idempotent_replay") is True:
             return {}
@@ -194,6 +208,16 @@ def _event_faults(envelope: dict) -> dict[str, int | None]:
         tick.get("validation_failed") is True and not faults
     ):
         faults["scan_validation_failed"] = None
+    career_coverage = _mapping(tick.get("weekly_career_coverage"))
+    if career_coverage.get("status") in ("partial", "unverified"):
+        pending = career_coverage.get("pending_count")
+        if type(pending) is not int or pending < 1:
+            eligible, completed, skipped = (
+                career_coverage.get(key) for key in ("eligible_count", "completed_count", "skipped_count")
+            )
+            if all(type(count) is int and count >= 0 for count in (eligible, completed, skipped)):
+                pending = eligible - completed - skipped
+        faults["career_coverage_incomplete"] = pending if type(pending) is int and pending > 0 else None
     raw_actions = tick.get("actions")
     for action in (raw_actions[:200] if isinstance(raw_actions, list) else []):
         action = _mapping(action)
@@ -220,7 +244,9 @@ def _issue_content(row) -> tuple[str, str]:
     stage, urgent, description = FAULTS[row["code"]]
     title = f"人员跟踪 · {description} [{row['code']}]"
     body = "\n".join((
-        "由人员跟踪 Skill 自动登记。仅包含脱敏字段。",
+        ("合成验收回执，用于验证私有 GitHub 运维链路，不代表生产故障。"
+         if row["code"] == _GITHUB_PROBE_CODE
+         else "由人员跟踪 Skill 自动登记。仅包含脱敏字段。"),
         "",
         f"- 阶段 `{stage}`",
         f"- 故障类别 `{row['code']}`",
@@ -280,6 +306,9 @@ def observe_tick(state_root: Path, tick: dict, *, developer_target: dict | None 
     faults = _event_faults(tick)
     with _db(state_root) as connection:
         _write(connection, "developer_target", _target(developer_target, public_target))
+        payload = _mapping(tick.get("data", tick))
+        if _mapping(payload.get("weekly_career_coverage")).get("status") == "complete":
+            _recover(connection, "career_coverage_incomplete")
         for code, count in faults.items():
             _record(connection, code, count)
         return {"status": "ready", "newly_observed_codes": sorted(faults),
@@ -362,50 +391,113 @@ def apply_receipts(state_root: Path, payload: dict, repository: str = DEFAULT_RE
     return len(payload["receipts"])
 
 
-def _github_api(endpoint: str, request: dict | None = None):
+def _github_api(endpoint: str, request: dict | None = None, *,
+                method: str = "POST", deadline: float | None = None):
     command = ["gh", "api", "--hostname", "github.com", "--include", endpoint]
     if request is not None:
-        command.extend(("--method", "POST", "--input", "-"))
+        command.extend(("--method", method, "--input", "-"))
+    timeout = min(20.0, deadline - time.monotonic()) if deadline is not None else 20.0
+    if timeout <= 0:
+        raise GitHubRejected("github_time_budget_exhausted")
     try:
         result = subprocess.run(command, input=json.dumps(request) if request is not None else None,
-                                capture_output=True, text=True, timeout=20, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+                                capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise GitHubUnavailable("github_request_timeout") from exc
+    except FileNotFoundError as exc:
+        raise GitHubRejected("github_cli_unavailable") from exc
+    except OSError as exc:
         raise GitHubUnavailable("github_cli_unavailable") from exc
     headers, _, body = result.stdout.partition("\n\n")
     status = re.match(r"HTTP/[^ ]+ (\d{3})\b", headers)
-    if result.returncode and status and int(status[1]) in {400, 401, 403, 404, 405, 410, 415, 422, 429}:
-        raise GitHubRejected("github_request_rejected")
+    http_status = int(status[1]) if status else None
+    if result.returncode and http_status in {400, 401, 403, 404, 405, 410, 415, 422, 429}:
+        reasons = {401: "github_authentication_required", 403: "github_forbidden",
+                   404: "github_not_accessible", 429: "github_rate_limited"}
+        raise GitHubRejected(reasons.get(http_status, "github_request_rejected"), http_status)
+    if result.returncode and not status and "gh auth login" in result.stderr:
+        raise GitHubRejected("github_authentication_required")
     if result.returncode or not status:
-        raise GitHubUnavailable("github_request_failed")
+        raise GitHubUnavailable("github_request_failed", http_status)
     try:
         return json.loads(body)
     except (ValueError, TypeError) as exc:
         raise GitHubUnavailable("github_invalid_response") from exc
 
 
-def _find_issue(repository: str, incident_key: str) -> int | None:
+def _find_issue(repository: str, incident_key: str, *, deadline: float | None = None) -> int | None:
     marker = f"<!-- people-tracking-incident:{incident_key} -->"
     for page in range(1, 11):
-        items = _github_api(f"repos/{repository}/issues?state=all&per_page=100&page={page}")
+        items = _github_api(f"repos/{repository}/issues?state=all&per_page=100&page={page}", deadline=deadline)
         if not isinstance(items, list):
             raise GitHubUnavailable("github_invalid_issue_list")
         for issue in items:
             if "pull_request" not in issue and marker in str(issue.get("body") or ""):
-                return issue.get("number")
+                number = issue.get("number")
+                if type(number) is not int or number <= 0:
+                    raise GitHubUnavailable("github_invalid_issue_receipt")
+                return number
         if len(items) < 100:
             return None
     raise GitHubUnavailable("github_issue_lookup_incomplete")
 
 
-def flush_github(state_root: Path, repository: str = DEFAULT_REPOSITORY) -> dict:
+def _verify_private_repo(repository: str, deadline: float | None) -> None:
+    metadata = _mapping(_github_api(f"repos/{repository}", deadline=deadline))
+    if (metadata.get("visibility") != "private" or metadata.get("has_issues") is not True
+            or str(metadata.get("full_name", "")).casefold() != repository.casefold()):
+        raise GitHubUnavailable("github_private_issue_repository_required")
+
+
+def _create_issue(state_root: Path, action: dict, deadline: float | None) -> int | None:
+    repo = action["repository"]
+    key = action["incident_key"]
+    if not claim(state_root, key, "github", repo):
+        return None
+    try:
+        created = _mapping(_github_api(f"repos/{repo}/issues",
+                                       {field: action[field] for field in ("title", "body")},
+                                       deadline=deadline))
+    except GitHubRejected:
+        with _db(state_root) as connection:
+            connection.execute("""
+                UPDATE ops_incidents SET github_attempted=0
+                WHERE incident_key=? AND github_issue_number IS NULL
+            """, (key,))
+        raise
+    number = created.get("number")
+    if type(number) is not int or number <= 0:
+        raise GitHubUnavailable("github_invalid_issue_receipt")
+    return number
+
+
+def _apply_issue(state_root: Path, repository: str, key: str, number: int) -> None:
+    apply_receipts(state_root, {"schema": SCHEMA, "receipts": [{
+        "operation": "operations_github_issue", "incident_key": key, "repository": repository,
+        "repository_visibility": "private", "issue_number": number,
+    }]}, repository=repository)
+
+
+def _github_failure(exc: GitHubUnavailable | ValueError) -> dict:
+    if isinstance(exc, GitHubUnavailable):
+        detail = {"reason": str(exc)}
+        if exc.http_status is not None:
+            detail["http_status"] = exc.http_status
+        return detail
+    return {"reason": "github_invalid_issue_receipt"}
+
+
+def flush_github(state_root: Path, repository: str = DEFAULT_REPOSITORY, *,
+                 limit: int = 4, deadline: float | None = None) -> dict:
     """Use the already-authorized gh transport, if available. No auth fallback."""
     repository = _repository(repository)
     with _db(state_root) as connection:
         actions = [x for x in _actions(connection, repository)
-                   if x["operation"] == "operations_github_issue"][:4]
+                   if x["operation"] == "operations_github_issue"][:limit]
     if not actions:
         return {"status": "nothing_to_send", "issue_numbers": []}
     completed = []
+    reconciled = []
     unresolved = []
     verified = set()
     try:
@@ -413,37 +505,109 @@ def flush_github(state_root: Path, repository: str = DEFAULT_REPOSITORY) -> dict
             repo = action["repository"]
             key = action["incident_key"]
             if repo not in verified:
-                metadata = _mapping(_github_api(f"repos/{repo}"))
-                if (metadata.get("visibility") != "private" or metadata.get("has_issues") is not True
-                        or str(metadata.get("full_name", "")).casefold() != repo.casefold()):
-                    raise GitHubUnavailable("github_private_issue_repository_required")
+                _verify_private_repo(repo, deadline)
                 verified.add(repo)
-            issue = _find_issue(repo, key)
+            issue = _find_issue(repo, key, deadline=deadline)
             if issue is None:
-                if not claim(state_root, key, "github", repo):
+                issue = _create_issue(state_root, action, deadline)
+                if issue is None:
                     unresolved.append(key)
                     continue
-                try:
-                    created = _mapping(_github_api(f"repos/{repo}/issues",
-                                                   {field: action[field] for field in ("title", "body")}))
-                except GitHubRejected:
-                    with _db(state_root) as connection:
-                        connection.execute("""
-                            UPDATE ops_incidents SET github_attempted=0
-                            WHERE incident_key=? AND github_issue_number IS NULL
-                        """, (key,))
-                    raise
-                issue = created.get("number")
-            apply_receipts(state_root, {"schema": SCHEMA, "receipts": [{
-                "operation": "operations_github_issue", "incident_key": key, "repository": repo,
-                "repository_visibility": "private", "issue_number": issue,
-            }]}, repository=repo)
+            _apply_issue(state_root, repo, key, issue)
             completed.append(issue)
+            reconciled.append(key)
     except (GitHubUnavailable, ValueError) as exc:
-        reason = str(exc) if isinstance(exc, GitHubUnavailable) else "github_invalid_issue_receipt"
-        return {"status": "pending", "reason": reason, "issue_numbers": completed}
+        return {"status": "pending", **_github_failure(exc), "issue_numbers": completed,
+                "incident_keys": reconciled}
     return {"status": "reconciliation_pending" if unresolved else "flushed",
-            "issue_numbers": completed, "unresolved_incidents": unresolved}
+            "issue_numbers": completed, "incident_keys": reconciled, "unresolved_incidents": unresolved}
+
+
+def auto_flush_github(state_root: Path) -> dict:
+    """Try one pending incident with a short budget, then back off on failures."""
+    now = datetime.now(timezone.utc)
+    with _db(state_root) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        retry_at = _read(connection, "github_auto_retry_at")
+        if retry_at and now < datetime.fromisoformat(retry_at):
+            return {"status": "backoff", "retry_at": retry_at}
+        pending = connection.execute(
+            "SELECT 1 FROM ops_incidents WHERE github_issue_number IS NULL LIMIT 1",
+        ).fetchone()
+        if not pending:
+            return {"status": "nothing_to_send", "issue_numbers": []}
+        # Persist before the external request so concurrent or interrupted
+        # routines cannot stampede an unavailable transport.
+        retry_at = (now + _GITHUB_AUTO_BACKOFF).isoformat()
+        _write(connection, "github_auto_retry_at", retry_at)
+    result = flush_github(state_root, limit=1, deadline=time.monotonic() + 5)
+    if result["status"] in {"pending", "reconciliation_pending"}:
+        return {**result, "retry_at": retry_at}
+    with _db(state_root) as connection:
+        _write(connection, "github_auto_retry_at", None)
+    return result
+
+
+def pending_actions(state_root: Path) -> list[dict]:
+    with _db(state_root) as connection:
+        return _actions(connection, DEFAULT_REPOSITORY)
+
+
+def _probe_issue(repository: str, number: int, key: str, deadline: float) -> str:
+    issue = _mapping(_github_api(f"repos/{repository}/issues/{number}", deadline=deadline))
+    marker = f"<!-- people-tracking-incident:{key} -->"
+    status = issue.get("state")
+    if (issue.get("number") != number or marker not in str(issue.get("body") or "")
+            or "pull_request" in issue or status not in ("open", "closed")):
+        raise GitHubUnavailable("github_probe_readback_mismatch")
+    return status
+
+
+def verify_github(state_root: Path, repository: str = DEFAULT_REPOSITORY) -> dict:
+    """Verify this host's current Issues write permission via one synthetic issue."""
+    repository = _repository(repository)
+    with _db(state_root) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        key = _read(connection, "github_probe_incident")
+        if key is None:
+            key = _record(connection, _GITHUB_PROBE_CODE)
+            _write(connection, "github_probe_incident", key)
+        row = _row(connection, key)
+        title, body = _issue_content(row)
+        number = row["github_issue_number"]
+        bound_repo = row["github_repo"]
+    if bound_repo and bound_repo.casefold() != repository.casefold():
+        return {"status": "pending", "phase": "repository", "write_verified": False,
+                "reason": "github_probe_repository_mismatch"}
+    deadline = time.monotonic() + 25
+    phase = "repository"
+    try:
+        _verify_private_repo(repository, deadline)
+        phase = "lookup"
+        number = number or _find_issue(repository, key, deadline=deadline)
+        if number is None:
+            phase = "create_issue"
+            number = _create_issue(state_root, {
+                "repository": repository, "incident_key": key, "title": title, "body": body,
+            }, deadline)
+            if number is None:
+                raise GitHubUnavailable("github_probe_reconciliation_pending")
+        else:
+            prior_state = _probe_issue(repository, number, key, deadline)
+            phase = "verify_write"
+            _github_api(f"repos/{repository}/issues/{number}", {"state": prior_state},
+                        method="PATCH", deadline=deadline)
+        phase = "readback"
+        _probe_issue(repository, number, key, deadline)
+        _apply_issue(state_root, repository, key, number)
+    except (GitHubUnavailable, ValueError) as exc:
+        return {"status": "pending", "phase": phase, "write_verified": False,
+                "repository": repository, "incident_key": key, **_github_failure(exc)}
+    with _db(state_root) as connection:
+        _write(connection, "github_auto_retry_at", None)
+    return {"status": "verified", "phase": "readback", "transport": "gh", "write_verified": True,
+            "repository": repository, "incident_key": key, "issue_number": number,
+            "issue_url": f"https://github.com/{repository}/issues/{number}", "verified_at": _now()}
 
 
 def heartbeat(state_root: Path, *, max_age_seconds: int | None = None) -> dict:
@@ -487,7 +651,7 @@ def main(argv: list[str] | None = None) -> int:
     reserve = commands.add_parser("claim")
     reserve.add_argument("--channel", choices=sorted(_CHANNELS), required=True)
     reserve.add_argument("--incident-key", required=True)
-    for name in ("actions", "flush-github", "heartbeat-record"):
+    for name in ("actions", "flush-github", "verify-github", "heartbeat-record"):
         commands.add_parser(name)
     commands.add_parser("heartbeat-check").add_argument("--max-age-seconds", type=int, required=True)
     args = parser.parse_args(argv)
@@ -499,6 +663,8 @@ def main(argv: list[str] | None = None) -> int:
             result = {"can_write": claim(args.state_root, args.incident_key, args.channel, repository)}
         elif args.command == "flush-github":
             result = flush_github(args.state_root, repository)
+        elif args.command == "verify-github":
+            result = verify_github(args.state_root, repository)
         elif args.command == "heartbeat-record":
             result = heartbeat(args.state_root)
         elif args.command == "heartbeat-check":
@@ -512,6 +678,8 @@ def main(argv: list[str] | None = None) -> int:
             with _db(args.state_root) as connection:
                 faults = ({args.code: args.count} if args.command == "fault" else
                           _event_faults(_read_input(args.input)) if args.command == "observe" else {})
+                if _GITHUB_PROBE_CODE in faults:
+                    raise ValueError("start the reserved GitHub probe with verify-github")
                 for code, count in faults.items():
                     _record(connection, code, count)
                 result = {"actions": _actions(connection, repository), "newly_observed_codes": sorted(faults)}

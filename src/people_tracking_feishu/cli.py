@@ -9,12 +9,14 @@ import os
 import platform
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import unicodedata
 import urllib.error
 import urllib.request
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -3090,6 +3092,8 @@ def command_digest(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, A
                 tracker_run_id=args.tracker_run_id,
                 apply=args.apply,
                 lark=cli,
+                **({"career_coverage_complete": False}
+                   if mode == "grokbot" and args.kind == "weekly" else {}),
             )
         if audience in {"developer", "both"}:
             results["developer"] = deliver_developer_digest(
@@ -3799,6 +3803,80 @@ def command_upgrade_resume(args: argparse.Namespace, paths: RuntimePaths) -> dic
     }
 
 
+def _weekly_career_coverage(progress: dict | None) -> dict[str, Any]:
+    """Classify the finalized search scope for this report, never a previous window."""
+    if not progress or not progress.get("final_cutoff_at"):
+        return {"status": "unverified"}
+    fields = ("eligible_count", "completed_count", "pending_count", "skipped_count")
+    counts = {key: progress.get(key) for key in fields}
+    if any(type(value) is not int or value < 0 for value in counts.values()) or (
+        counts["eligible_count"] != counts["completed_count"] + counts["pending_count"] + counts["skipped_count"]
+    ):
+        return {"status": "unverified"}
+    result = {**counts,
+              "final_cutoff_at": progress["final_cutoff_at"], "coverage_through": progress.get("coverage_through")}
+    if counts["eligible_count"] == counts["skipped_count"]:
+        return {**result, "status": "no_eligible"}
+    covered = progress.get("coverage_through")
+    try:
+        complete = bool(covered and counts["pending_count"] == 0 and datetime.fromisoformat(covered) >=
+                        datetime.fromisoformat(progress["final_cutoff_at"]))
+    except (TypeError, ValueError):
+        return {**result, "status": "unverified"}
+    return {**result, "status": "complete" if complete else "partial"}
+
+
+def command_grokbot_status(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
+    """Summarize the exact bound runtime with read-only, roster-free evidence."""
+    del args
+    config = load_config(paths, required=False)
+    result = {"runtime_mode": _runtime_mode(config), "configuration": (config or {}).get("state", "missing"),
+              "state": "missing", "last_scheduled_tick": None, "last_scan": None,
+              "career_search": None, "weekly_career_coverage": None, "last_weekly": None}
+    if not paths.database.is_file():
+        return result
+    with closing(sqlite3.connect(paths.database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"portable_meta", "runtime_runs", "people", "report_ledger", "delivery_outbox"} <= tables:
+            return {**result, "state": "uninitialized"}
+        result["state"] = "present"
+        result["tracked_people"] = db.execute("SELECT COUNT(*) FROM people").fetchone()[0]
+        if "source_roster_records" in tables:
+            result["active_roster_records"] = db.execute(
+                "SELECT COUNT(*) FROM source_roster_records WHERE status='active'"
+            ).fetchone()[0]
+
+        def meta(key):
+            row = db.execute("SELECT value_json FROM portable_meta WHERE key=?", (key,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+        for field, key, columns in (
+            ("last_scheduled_tick", "last_grokbot_scheduled_tick", ("trigger", "started_at", "finished_at", "provenance")),
+            ("career_search", "last_career_search_progress", ("window_key", "status", "eligible_count",
+             "completed_count", "pending_count", "skipped_count", "search_target_until", "coverage_through")),
+            ("weekly_career_coverage", "last_weekly_career_coverage", ("status", "eligible_count",
+             "completed_count", "pending_count", "skipped_count", "final_cutoff_at", "coverage_through")),
+        ):
+            item = meta(key)
+            if isinstance(item, dict):
+                result[field] = {column: item.get(column) for column in columns}
+        last_scan = db.execute(
+            "SELECT status,started_at,completed_at FROM runtime_runs WHERE action='scan' "
+            "ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+        result["last_scan"] = dict(last_scan) if last_scan else None
+        last_weekly = db.execute(
+            """SELECT r.window_start,r.window_end,r.status,
+                      d.doc_url IS NOT NULL AS document_receipt,d.message_id IS NOT NULL AS message_receipt
+               FROM report_ledger r LEFT JOIN delivery_outbox d USING(report_key)
+               WHERE r.audience='public' AND r.output_kind='weekly'
+               ORDER BY r.created_at DESC LIMIT 1"""
+        ).fetchone()
+        result["last_weekly"] = dict(last_weekly) if last_weekly else None
+    return result
+
+
 def command_schedule_tick(args: argparse.Namespace, paths: RuntimePaths) -> dict[str, Any]:
     config = load_config(paths)
     mode = _runtime_mode(config)
@@ -3855,6 +3933,7 @@ def _run_grokbot_tick(args: argparse.Namespace, paths: RuntimePaths, config: dic
             try:
                 state.set_meta("last_grokbot_tick", {**host, "finished_at": utc_now()})
                 if refs["trigger"] == "scheduled":
+                    state.set_meta("last_grokbot_scheduled_tick", {**host, "finished_at": utc_now()})
                     operations.heartbeat(paths.state_root)
                 _append_grokbot_operations(paths, state, config, result)
             finally:
@@ -3878,9 +3957,16 @@ def _append_grokbot_operations(
             paths.state_root, outcome, developer_target=developer_target,
             public_target=_audience_output_config(config, "public").get("message"),
         )
-        result["operations"] = {key: value for key, value in feedback.items() if key != "actions"}
-        if feedback.get("actions"):
-            result.setdefault("actions", []).extend(feedback["actions"])
+        detail = {key: value for key, value in feedback.items() if key != "actions"}
+        result["operations"] = detail
+        operation_actions = feedback.get("actions") or []
+        if any(action.get("operation") == "operations_github_issue" for action in operation_actions):
+            detail["github_delivery"] = operations.auto_flush_github(paths.state_root)
+            # Leave still-pending actions visible to a native connector.
+            if detail["github_delivery"].get("incident_keys"):
+                operation_actions = operations.pending_actions(paths.state_root)
+        if operation_actions:
+            result.setdefault("actions", []).extend(operation_actions)
     except Exception as exc:
         result["operations"] = {"status": "error", "error_type": type(exc).__name__}
 
@@ -4269,6 +4355,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
         search_waiting = False
         weekly_waiting_for_career_search = False
         career_search_progress = None
+        weekly_career_coverage = None
         if not (validation_failed or roster_bridge_waiting or master_bridge_waiting):
             through = datetime.now(timezone.utc)
             # A scan can complete after the tick's initial clock reading.
@@ -4309,7 +4396,9 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                         "decision_authority": "skill_host_agent",
                         "next": "Apply review-apply and resume schedule-tick",
                     })
-            if not reviews_waiting:
+            # The report still waits for fact review. On Grokbot, a pending
+            # academic/material batch must not prevent career work from being leased.
+            if not reviews_waiting or mode == "grokbot":
                 schedule = config["schedule"]
                 final_search_target = None
                 search_period_at = now
@@ -4526,8 +4615,20 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
                 continue
             mode = _runtime_mode(config)
             cli = _lark(args.lark_cli, strict=True) if mode == "claude_lark_cli" else None
+            coverage_arg = {}
+            if mode == "grokbot" and kind == "weekly":
+                active_window = resolve_report_window(
+                    state, audience="public", output_kind="weekly",
+                    timezone_name=config["schedule"]["timezone"], at=datetime.now(timezone.utc),
+                )
+                if not state.report(active_window.report_key):
+                    weekly_career_coverage = _weekly_career_coverage(career_search_progress)
+                    state.set_meta("last_weekly_career_coverage", weekly_career_coverage)
+                coverage_arg["career_coverage_complete"] = bool(
+                    weekly_career_coverage and weekly_career_coverage["status"] == "complete"
+                )
             public_result = deliver_digest(
-                state, paths, config, output_kind=kind, apply=True, lark=cli
+                state, paths, config, output_kind=kind, apply=True, lark=cli, **coverage_arg
             )
             developer_result = deliver_developer_digest(
                 state, paths, developer_config, output_kind=kind, apply=True, lark=cli
@@ -4590,6 +4691,7 @@ def _run_schedule_tick(args: argparse.Namespace, paths: RuntimePaths, config: di
             "career_search_waiting": search_waiting,
             "weekly_waiting_for_career_search": weekly_waiting_for_career_search,
             "career_search_progress": career_search_progress,
+            "weekly_career_coverage": weekly_career_coverage,
             "actions": actions,
             "next": (
                 "complete every roster read bridge and rerun schedule-tick"
@@ -4834,6 +4936,7 @@ def parser() -> argparse.ArgumentParser:
     ops.add_argument("operations_args", nargs=argparse.REMAINDER)
     grokbot_acceptance.add_parser(commands)
     grokbot_delivery_check.add_parser(commands)
+    commands.add_parser("grokbot-status", help="read aggregate evidence from the bound Grokbot state")
     return root
 
 
@@ -4873,6 +4976,7 @@ def main(argv: list[str] | None = None) -> int:
             "schedule-tick": command_schedule_tick,
             "grokbot-acceptance": grokbot_acceptance.command,
             "grokbot-delivery-check": grokbot_delivery_check.command,
+            "grokbot-status": command_grokbot_status,
         }
         data = handlers[args.command](args, paths)
         scan_partial = (

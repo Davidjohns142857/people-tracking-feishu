@@ -119,7 +119,10 @@ def deploy(args) -> dict:
             raise RuntimeError("install receipt or preserved configuration failed validation")
         record.update(phase="applied", scope="installed; existing scheduled run still needs validation",
                       backup=str(backup), launcher=installed["launcher"], release_dir=installed["release"],
-                      resume_argv=result["resume_argv"])
+                      resume_argv=result["resume_argv"], post_install_checks={
+                          "runtime_readback": [installed["launcher"], "grokbot-status", "--json"],
+                          "github_write_receipt": [installed["launcher"], "operations", "verify-github", "--json"],
+                      })
         _save(record_file, record)
         return record
 
