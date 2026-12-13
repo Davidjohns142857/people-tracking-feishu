@@ -8,6 +8,9 @@ OpenClaw、Grokbot 或 Claude Agent，以 SQLite 保存确认基线、候选变�
 
 ## v0.11：创业与任职动态发现
 
+`0.11.0-portable.8` 支持原 Grokbot 配置已验证但尚未启用时安全接管 launcher 和状态根，
+返回显式启用步骤。正常周报沿用已确认的名单与配置。职业补查会在审核后保留新核实的历史职业事实及真实日期。
+
 `0.11.0-portable.7` 在实际 Grokbot 宿主核对 GitHub 写入及回读，自动处理已授权的故障队列。
 新增生产状态聚合读回，并在职业覆盖未完成的 Grokbot 周报上显示零条的证据边界。
 
@@ -103,7 +106,7 @@ launchd/systemd，也不会把缺少 Agent 裁决能力的裸 `schedule-tick` �
 缺少 `.sha256` 时停止，不得解压、导入或执行包内任何 Python：
 
 ```bash
-release_version="0.11.0-portable.7"
+release_version="0.11.0-portable.8"
 archive="people-tracking-feishu-${release_version}.zip"
 checksum_file="${archive}.sha256"
 
@@ -117,7 +120,7 @@ shasum -a 256 -c "${checksum_file}"
 只有 checksum 返回成功后，才解压并执行包内校验器：
 
 ```bash
-release_version="0.11.0-portable.7"
+release_version="0.11.0-portable.8"
 archive="people-tracking-feishu-${release_version}.zip"
 unzip "${archive}"
 cd "people-tracking-feishu-${release_version}"

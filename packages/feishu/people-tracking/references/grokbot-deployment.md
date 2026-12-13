@@ -23,7 +23,11 @@ python3 -B grokbot_deploy.py --config-root EXISTING_CONFIG --state-root EXISTING
   --evidence-root PRIVATE_DEPLOYMENT_EVIDENCE [--skill-root GROKBOT_SKILL_PARENT] [--apply]
 ```
 
-4. 以 argv 执行 `resume_argv`。根据返回的 `scheduler` 信息，在 Grokbot 管理工具中就地更新**同一个任务**
+4. 已启用的配置以 argv 执行 `resume_argv`。若安装回执给出 `activation_required=true`，说明原配置
+   已验证但尚未启用。保留原任务与飞书目标，核对权威名单和接收配置，取得明确的“确认启用”后执行
+   `activation_argv`。按原动作约定回填并续跑 bootstrap，确认名单已导入、基线状态可核查、配置已启用。
+   安装与启用分开记账。运行回执给出 `activation_required` 时先处理启用，不用临时扫描代替正式周报。
+   根据返回的 `scheduler` 信息，在 Grokbot 管理工具中就地更新**同一个任务**
    的入口与执行说明，并重新读出 ID、频率、时区和开关。保留原策略。若任务只能由用户授权维护，把准确任务、
    缺少的授权和应使用的入口合并汇报一次。更新期间保持一条正式任务。部署记录出现 `applying` 且无安装回执
    时，核对实际 launcher 和安装状态，避免把重发当恢复。回滚前对账实际飞书文档、消息和报告游标。

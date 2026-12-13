@@ -1091,6 +1091,7 @@ def test_local_schedule_tick_fails_closed_without_a_host_agent(tmp_path: Path) -
         cli_module._install_configured_scheduler(
             _enabled_config(runtime="claude_lark_cli"),
             argparse.Namespace(launcher=tmp_path / "launcher"),
+            paths,
         )
     result = command_schedule_tick(argparse.Namespace(lark_cli=None), paths)
 
